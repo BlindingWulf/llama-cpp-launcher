@@ -12,6 +12,8 @@ pub struct Gpu {
 pub struct Hardware {
     pub cpu: String,
     pub cores: usize,
+    #[serde(default)]
+    pub threads: usize,
     pub ram_gib: f64,
     pub available_ram_gib: f64,
     pub gpus: Vec<Gpu>,
@@ -26,6 +28,7 @@ pub fn detect() -> Hardware {
             .map(|c| c.brand().into())
             .unwrap_or_default(),
         cores: System::physical_core_count().unwrap_or(1),
+        threads: system.cpus().len(),
         ram_gib: system.total_memory() as f64 / 1073741824.,
         available_ram_gib: system.available_memory() as f64 / 1073741824.,
         gpus: vec![],

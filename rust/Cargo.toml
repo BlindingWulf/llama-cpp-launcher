@@ -1,6 +1,6 @@
 [package]
 name = "llama-launcher-rust"
-version = "2.0.0"
+version = "2.0.1"
 edition = "2024"
 rust-version = "1.98"
 license = "MIT"
@@ -34,6 +34,7 @@ windows = { version = "0.62", features = ["Win32_Foundation", "Win32_Storage_Fil
 
 [dev-dependencies]
 tempfile = "3"
+png = "0.18"
 
 [build-dependencies]
 winresource = "0.1.31"

@@ -116,13 +116,13 @@ fn run() -> Result<()> {
                 store.value.window_width.max(840) as f32,
                 store.value.window_height.max(650) as f32,
             ])
-            .with_min_inner_size([780., 600.]),
+            .with_min_inner_size([684., 561.]),
         renderer: eframe::Renderer::Glow,
         ..Default::default()
     };
     let app = launcher::ui::NativeApp::new(store, app, instance);
     eframe::run_native(
-        "llama.cpp Launcher Rust",
+        "llama.cpp Launcher",
         options,
         Box::new(move |_| Ok(Box::new(app))),
     )

@@ -134,6 +134,12 @@ pub fn configure_firewall(engine: &Path, port: u16) -> Result<()> {
     Ok(())
 }
 pub fn request_firewall(engine: &Path, port: u16) -> Result<()> {
+    ensure!(
+        port >= 1024
+            && engine.is_file()
+            && engine.file_name().is_some_and(|n| n == "llama-server.exe"),
+        "Select an installed engine before configuring the firewall"
+    );
     #[cfg(windows)]
     unsafe {
         use windows::{
@@ -161,6 +167,44 @@ pub fn request_firewall(engine: &Path, port: u16) -> Result<()> {
         ensure!(
             result.0 as usize > 32,
             "Administrator approval was cancelled or unavailable"
+        );
+    }
+    Ok(())
+}
+
+pub fn lan_address() -> String {
+    // A connected UDP socket selects the local route without sending any packets.
+    std::net::UdpSocket::bind("0.0.0.0:0")
+        .and_then(|socket| {
+            socket.connect("192.0.2.1:9")?;
+            socket.local_addr()
+        })
+        .map(|address| address.ip().to_string())
+        .unwrap_or_default()
+}
+
+pub fn open_path(path: &Path) -> Result<()> {
+    ensure!(path.exists(), "The selected file or folder is missing");
+    #[cfg(windows)]
+    unsafe {
+        use windows::{
+            Win32::UI::{Shell::ShellExecuteW, WindowsAndMessaging::SW_SHOWNORMAL},
+            core::PCWSTR,
+        };
+        let wide = |s: &str| s.encode_utf16().chain(Some(0)).collect::<Vec<u16>>();
+        let file = wide(&path.to_string_lossy());
+        let verb = wide("open");
+        let result = ShellExecuteW(
+            None,
+            PCWSTR(verb.as_ptr()),
+            PCWSTR(file.as_ptr()),
+            PCWSTR::null(),
+            PCWSTR::null(),
+            SW_SHOWNORMAL,
+        );
+        ensure!(
+            result.0 as usize > 32,
+            "Windows could not open the selected file or folder"
         );
     }
     Ok(())

@@ -30,3 +30,13 @@ A healthy owned server can remain running after normal app close and reconnect o
 A future Qwen architecture can be inspected without relying on its filename. N-gram modes and MTP require support advertised by the selected engine. No launcher can guarantee support for an unreleased model; update llama.cpp when that architecture becomes available. Auto Optimize preserves unmeasured learned-table placement settings instead of assuming a memory-saving recipe.
 
 This is a new UI implementation. Automated checks cover its controls and backend behavior; a manual usability pass and real large-model allocation tests remain useful before replacing the established app.
+
+The GUI follows the original C# launcher: compact header, hardware summary, Model / Advanced / Network / Diagnostics / About tabs, paired cache sliders and dropdowns, two-column Model controls, and a persistent Start / Restart / Stop / Unload / Save footer. Segoe UI is loaded from Windows with a built-in fallback; no font file is redistributed.
+
+Render the actual UI without opening a native window:
+
+```powershell
+cargo run --locked --example render_gui -- .test-output/gui-faithful
+```
+
+This renders all five pages and the narrow Model layout with synthetic fixtures. It never reads installed settings, detects hardware, discovers LAN addresses, or sends desktop input.
