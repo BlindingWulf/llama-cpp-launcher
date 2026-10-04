@@ -1,0 +1,561 @@
+using System.Drawing.Drawing2D;
+using System.Runtime.InteropServices;
+
+namespace LlamaLauncher;
+
+public sealed class ThemedScrollHost : Control
+{
+    const int BarWidth = 14;
+    Control? content;
+    int offset, dragStartY, dragStartOffset;
+    bool dragging, layingOut;
+    public Color TrackBackColor { get; set; } = Color.FromArgb(25, 25, 25);
+    public Color ThumbColor { get; set; } = Color.FromArgb(105, 105, 105);
+    public Color ThumbHoverColor { get; set; } = Color.FromArgb(130, 130, 130);
+
+    public ThemedScrollHost()
+    {
+        SetStyle(ControlStyles.UserPaint | ControlStyles.AllPaintingInWmPaint | ControlStyles.OptimizedDoubleBuffer | ControlStyles.Selectable, true);
+        TabStop = true;
+        AccessibleRole = AccessibleRole.Pane;
+        AccessibleName = "Scrollable settings page";
+        ResizeRedraw = true;
+    }
+
+    public void SetContent(Control value)
+    {
+        Controls.Clear();
+        content = value;
+        value.Dock = DockStyle.None;
+        value.Anchor = AnchorStyles.Top | AnchorStyles.Left | AnchorStyles.Right;
+        value.SizeChanged += (_, _) => UpdateContentBounds();
+        Controls.Add(value);
+        UpdateContentBounds();
+    }
+
+    int MaximumOffset => content == null ? 0 : Math.Max(0, content.Height - ClientSize.Height);
+
+    protected override void OnLayout(LayoutEventArgs levent)
+    {
+        base.OnLayout(levent);
+        UpdateContentBounds();
+    }
+
+    void UpdateContentBounds()
+    {
+        if (content == null || layingOut || ClientSize.Width <= BarWidth)
+            return;
+        layingOut = true;
+        try
+        {
+            int width = Math.Max(1, ClientSize.Width - BarWidth);
+            var preferred = content.GetPreferredSize(new Size(width, 0));
+            content.Size = new Size(width, Math.Max(preferred.Height, content.MinimumSize.Height));
+            offset = Math.Clamp(offset, 0, MaximumOffset);
+            content.Location = new Point(0, -offset);
+            Invalidate();
+        }
+        finally { layingOut = false; }
+    }
+
+    Rectangle ThumbRectangle()
+    {
+        var track = new Rectangle(Width - BarWidth, 0, BarWidth, Height);
+        if (content == null || MaximumOffset == 0 || track.Height <= 0)
+            return Rectangle.Empty;
+        int thumbHeight = Math.Clamp((int)Math.Round(track.Height * track.Height / (double)Math.Max(track.Height, content.Height)), 30, track.Height);
+        int travel = Math.Max(1, track.Height - thumbHeight - 4);
+        int top = 2 + (int)Math.Round(travel * offset / (double)Math.Max(1, MaximumOffset));
+        return new Rectangle(track.Left + 4, top, 6, thumbHeight);
+    }
+
+    void ScrollTo(int value)
+    {
+        int next = Math.Clamp(value, 0, MaximumOffset);
+        if (next == offset)
+            return;
+        offset = next;
+        if (content != null)
+            content.Top = -offset;
+        Invalidate();
+    }
+
+    protected override void OnPaint(PaintEventArgs e)
+    {
+        base.OnPaint(e);
+        var track = new Rectangle(Math.Max(0, Width - BarWidth), 0, BarWidth, Height);
+        using var trackBrush = new SolidBrush(TrackBackColor);
+        e.Graphics.FillRectangle(trackBrush, track);
+        var thumb = ThumbRectangle();
+        if (!thumb.IsEmpty)
+        {
+            using var thumbBrush = new SolidBrush(ClientRectangle.Contains(PointToClient(Cursor.Position)) ? ThumbHoverColor : ThumbColor);
+            e.Graphics.FillRectangle(thumbBrush, thumb);
+        }
+    }
+
+    protected override void OnMouseWheel(MouseEventArgs e)
+    {
+        ScrollTo(offset - Math.Sign(e.Delta) * 54);
+        base.OnMouseWheel(e);
+    }
+
+    protected override void OnMouseDown(MouseEventArgs e)
+    {
+        base.OnMouseDown(e);
+        if (e.X < Width - BarWidth)
+            return;
+        Focus();
+        var thumb = ThumbRectangle();
+        if (thumb.Contains(e.Location))
+        {
+            dragging = true;
+            dragStartY = e.Y;
+            dragStartOffset = offset;
+            Capture = true;
+        }
+        else
+            ScrollTo(offset + (e.Y < thumb.Top ? -ClientSize.Height : ClientSize.Height));
+    }
+
+    protected override void OnMouseMove(MouseEventArgs e)
+    {
+        base.OnMouseMove(e);
+        if (!dragging)
+        {
+            Invalidate(new Rectangle(Math.Max(0, Width - BarWidth), 0, BarWidth, Height));
+            return;
+        }
+        var thumb = ThumbRectangle();
+        int travel = Math.Max(1, Height - thumb.Height - 4);
+        ScrollTo(dragStartOffset + (int)Math.Round((e.Y - dragStartY) * MaximumOffset / (double)travel));
+    }
+
+    protected override void OnMouseUp(MouseEventArgs e)
+    {
+        dragging = false;
+        Capture = false;
+        base.OnMouseUp(e);
+    }
+
+    protected override void OnKeyDown(KeyEventArgs e)
+    {
+        if (e.KeyCode == Keys.Up) ScrollTo(offset - 36);
+        else if (e.KeyCode == Keys.Down) ScrollTo(offset + 36);
+        else if (e.KeyCode == Keys.PageUp) ScrollTo(offset - ClientSize.Height);
+        else if (e.KeyCode == Keys.PageDown) ScrollTo(offset + ClientSize.Height);
+        else if (e.KeyCode == Keys.Home) ScrollTo(0);
+        else if (e.KeyCode == Keys.End) ScrollTo(MaximumOffset);
+        else { base.OnKeyDown(e); return; }
+        e.Handled = true;
+    }
+}
+
+public sealed class ThemedComboBox : ComboBox
+{
+    const int WmPaint = 0x000F, WmPrint = 0x0317, WmPrintClient = 0x0318;
+    public Color ChromeBackColor { get; set; } = Color.FromArgb(48, 48, 48);
+    public Color ChromeForeColor { get; set; } = Color.FromArgb(210, 210, 210);
+    public Color ChromeBorderColor { get; set; } = Color.FromArgb(76, 76, 76);
+
+    protected override void WndProc(ref Message m)
+    {
+        base.WndProc(ref m);
+        if (m.Msg == WmPaint)
+        {
+            using var graphics = Graphics.FromHwnd(Handle);
+            DrawChrome(graphics);
+        }
+        else if ((m.Msg == WmPrint || m.Msg == WmPrintClient) && m.WParam != IntPtr.Zero)
+        {
+            using var graphics = Graphics.FromHdc(m.WParam);
+            DrawChrome(graphics);
+        }
+    }
+
+    void DrawChrome(Graphics graphics)
+    {
+        int buttonWidth = Math.Min(22, Math.Max(18, SystemInformation.VerticalScrollBarWidth + 2));
+        var button = new Rectangle(Math.Max(0, ClientSize.Width - buttonWidth), 1, buttonWidth - 1, Math.Max(0, ClientSize.Height - 2));
+        using var background = new SolidBrush(ChromeBackColor);
+        using var border = new Pen(ChromeBorderColor);
+        using var arrow = new Pen(ChromeForeColor, 1.4f) { StartCap = LineCap.Round, EndCap = LineCap.Round };
+        graphics.FillRectangle(background, button);
+        graphics.DrawLine(border, button.Left, button.Top, button.Left, button.Bottom);
+        graphics.DrawRectangle(border, 0, 0, Math.Max(0, ClientSize.Width - 1), Math.Max(0, ClientSize.Height - 1));
+        int cx = button.Left + button.Width / 2, cy = button.Top + button.Height / 2;
+        graphics.DrawLine(arrow, cx - 3, cy - 2, cx, cy + 1);
+        graphics.DrawLine(arrow, cx, cy + 1, cx + 3, cy - 2);
+    }
+}
+
+public sealed class ThemedNumericUpDown : NumericUpDown
+{
+    const int WmPaint = 0x000F, WmPrint = 0x0317, WmPrintClient = 0x0318;
+    public Color ChromeBackColor { get; set; } = Color.FromArgb(48, 48, 48);
+    public Color ChromeForeColor { get; set; } = Color.FromArgb(210, 210, 210);
+    public Color ChromeBorderColor { get; set; } = Color.FromArgb(76, 76, 76);
+
+    protected override void WndProc(ref Message m)
+    {
+        base.WndProc(ref m);
+        if (m.Msg == WmPaint)
+        {
+            using var graphics = Graphics.FromHwnd(Handle);
+            DrawChrome(graphics);
+        }
+        else if ((m.Msg == WmPrint || m.Msg == WmPrintClient) && m.WParam != IntPtr.Zero)
+        {
+            using var graphics = Graphics.FromHdc(m.WParam);
+            DrawChrome(graphics);
+        }
+    }
+
+    void DrawChrome(Graphics graphics)
+    {
+        int buttonWidth = Math.Min(22, Math.Max(18, SystemInformation.VerticalScrollBarWidth + 2));
+        var buttons = new Rectangle(Math.Max(0, ClientSize.Width - buttonWidth), 1, buttonWidth - 1, Math.Max(0, ClientSize.Height - 2));
+        using var background = new SolidBrush(ChromeBackColor);
+        using var border = new Pen(ChromeBorderColor);
+        using var arrow = new SolidBrush(ChromeForeColor);
+        graphics.FillRectangle(background, buttons);
+        int middle = buttons.Top + buttons.Height / 2;
+        graphics.DrawLine(border, buttons.Left, buttons.Top, buttons.Left, buttons.Bottom);
+        graphics.DrawLine(border, buttons.Left, middle, buttons.Right, middle);
+        graphics.DrawRectangle(border, 0, 0, Math.Max(0, ClientSize.Width - 1), Math.Max(0, ClientSize.Height - 1));
+        int cx = buttons.Left + buttons.Width / 2;
+        graphics.FillPolygon(arrow, new[] { new Point(cx, middle - 5), new Point(cx - 3, middle - 2), new Point(cx + 3, middle - 2) });
+        graphics.FillPolygon(arrow, new[] { new Point(cx, middle + 5), new Point(cx - 3, middle + 2), new Point(cx + 3, middle + 2) });
+    }
+}
+
+public sealed class ThemedTabControl : TabControl
+{
+    public Color HeaderColor { get; set; } = Color.FromArgb(32, 32, 32);
+    public Color SelectedColor { get; set; } = Color.FromArgb(39, 39, 39);
+    public Color TextColor { get; set; } = Color.White;
+    public Color MutedTextColor { get; set; } = Color.Silver;
+    public Color AccentColor { get; set; } = Color.FromArgb(0, 120, 212);
+    public Color BorderColor { get; set; } = Color.FromArgb(69, 69, 69);
+
+    public ThemedTabControl()
+    {
+        SetStyle(ControlStyles.UserPaint | ControlStyles.AllPaintingInWmPaint | ControlStyles.OptimizedDoubleBuffer, true);
+        Padding = new Point(12, 4);
+    }
+
+    protected override void OnPaint(PaintEventArgs e)
+    {
+        using var background = new SolidBrush(HeaderColor);
+        e.Graphics.FillRectangle(background, ClientRectangle);
+        for (int i = 0; i < TabCount; i++)
+        {
+            Rectangle rect = GetTabRect(i);
+            bool selected = i == SelectedIndex;
+            using var tabBrush = new SolidBrush(selected ? SelectedColor : HeaderColor);
+            e.Graphics.FillRectangle(tabBrush, rect);
+            TextRenderer.DrawText(e.Graphics, TabPages[i].Text, Font, rect, selected ? TextColor : MutedTextColor,
+                TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter | TextFormatFlags.EndEllipsis);
+            if (selected)
+                using (var accent = new Pen(AccentColor, 2))
+                    e.Graphics.DrawLine(accent, rect.Left + 4, rect.Bottom - 2, rect.Right - 4, rect.Bottom - 2);
+        }
+        Rectangle page = DisplayRectangle;
+        using var border = new Pen(BorderColor);
+        e.Graphics.DrawRectangle(border, page.Left - 1, page.Top - 1, page.Width + 1, page.Height + 1);
+    }
+}
+
+public sealed class CompactTrackBar : Control
+{
+    int minimum;
+    int maximum = 1;
+    int value;
+    bool dragging;
+    public event EventHandler? ValueChanged;
+    public int Minimum { get => minimum; set { minimum = value; Value = this.value; } }
+    public int Maximum { get => maximum; set { maximum = Math.Max(minimum + 1, value); Value = this.value; } }
+    public int Value
+    {
+        get => value;
+        set
+        {
+            int next = Math.Clamp(value, Minimum, Maximum);
+            if (this.value == next)
+                return;
+            this.value = next;
+            AccessibleDescription = $"Value {next} of {Maximum}";
+            Invalidate();
+            ValueChanged?.Invoke(this, EventArgs.Empty);
+        }
+    }
+    public Color TrackColor { get; set; } = Color.FromArgb(100, 100, 100);
+    public Color AccentColor { get; set; } = Color.FromArgb(0, 120, 212);
+
+    public CompactTrackBar()
+    {
+        SetStyle(ControlStyles.UserPaint | ControlStyles.AllPaintingInWmPaint | ControlStyles.OptimizedDoubleBuffer | ControlStyles.Selectable, true);
+        Height = 24;
+        TabStop = true;
+        AccessibleRole = AccessibleRole.Slider;
+        Margin = new Padding(0, 0, 8, 0);
+        MaximumSize = new Size(440, 24);
+        MinimumSize = new Size(110, 24);
+    }
+
+    protected override void OnPaint(PaintEventArgs e)
+    {
+        base.OnPaint(e);
+        e.Graphics.SmoothingMode = SmoothingMode.AntiAlias;
+        int left = 7, right = Math.Max(left + 1, Width - 8), y = Height / 2 - 1;
+        using var track = new Pen(TrackColor, 2);
+        e.Graphics.DrawLine(track, left, y, right, y);
+        int steps = Maximum - Minimum;
+        if (steps <= 16)
+            for (int i = 0; i <= steps; i++)
+            {
+                int x = left + (int)Math.Round((right - left) * i / (double)Math.Max(1, steps));
+                e.Graphics.DrawLine(track, x, y + 4, x, y + 7);
+            }
+        int thumbX = left + (int)Math.Round((right - left) * (Value - Minimum) / (double)Math.Max(1, steps));
+        using var thumb = new SolidBrush(AccentColor);
+        e.Graphics.FillEllipse(thumb, thumbX - 5, y - 5, 11, 11);
+        if (Focused && ShowFocusCues)
+            ControlPaint.DrawFocusRectangle(e.Graphics, ClientRectangle, ForeColor, BackColor);
+    }
+
+    protected override void OnMouseDown(MouseEventArgs e)
+    {
+        base.OnMouseDown(e);
+        Focus();
+        dragging = true;
+        SetFromX(e.X);
+    }
+
+    protected override void OnMouseMove(MouseEventArgs e)
+    {
+        base.OnMouseMove(e);
+        if (dragging)
+            SetFromX(e.X);
+    }
+
+    protected override void OnMouseUp(MouseEventArgs e)
+    {
+        dragging = false;
+        base.OnMouseUp(e);
+    }
+
+    protected override void OnKeyDown(KeyEventArgs e)
+    {
+        if (e.KeyCode is Keys.Left or Keys.Down) { Value--; e.Handled = true; }
+        else if (e.KeyCode is Keys.Right or Keys.Up) { Value++; e.Handled = true; }
+        else if (e.KeyCode == Keys.Home) { Value = Minimum; e.Handled = true; }
+        else if (e.KeyCode == Keys.End) { Value = Maximum; e.Handled = true; }
+        base.OnKeyDown(e);
+    }
+
+    void SetFromX(int x)
+    {
+        double ratio = Math.Clamp((x - 7d) / Math.Max(1, Width - 15d), 0, 1);
+        Value = Minimum + (int)Math.Round(ratio * (Maximum - Minimum));
+    }
+}
+
+public sealed class InfoButton : Button
+{
+    public string LongHelp { get; }
+
+    public InfoButton(string longHelp)
+    {
+        LongHelp = longHelp;
+        Text = "i";
+        FlatStyle = FlatStyle.Flat;
+        FlatAppearance.BorderSize = 0;
+        Font = new Font("Segoe UI", 8.5f, FontStyle.Bold);
+        Size = new Size(19, 19);
+        MinimumSize = Size;
+        MaximumSize = Size;
+        Padding = Padding.Empty;
+        Margin = new Padding(3, 4, 2, 2);
+        TabStop = true;
+        AccessibleName = "More information";
+        AccessibleDescription = longHelp;
+        AccessibleRole = AccessibleRole.PushButton;
+        Resize += (_, _) => MakeCircular();
+        MakeCircular();
+    }
+
+    protected override void OnPaint(PaintEventArgs e)
+    {
+        e.Graphics.SmoothingMode = SmoothingMode.AntiAlias;
+        Rectangle circle = Rectangle.Inflate(ClientRectangle, -1, -1);
+        using var fill = new SolidBrush(BackColor);
+        using var border = new Pen(ForeColor);
+        e.Graphics.FillEllipse(fill, circle);
+        e.Graphics.DrawEllipse(border, circle);
+        TextRenderer.DrawText(e.Graphics, "i", Font, ClientRectangle, ForeColor, TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter | TextFormatFlags.NoPadding);
+        if (Focused && ShowFocusCues)
+            ControlPaint.DrawFocusRectangle(e.Graphics, Rectangle.Inflate(circle, -3, -3), ForeColor, BackColor);
+    }
+
+    void MakeCircular()
+    {
+        using var path = new GraphicsPath();
+        path.AddEllipse(ClientRectangle);
+        Region?.Dispose();
+        Region = new Region(path);
+    }
+}
+
+public sealed class ThemedButton : Button
+{
+    public Color DisabledBackColor { get; set; } = Color.FromArgb(52, 52, 52);
+    public Color DisabledForeColor { get; set; } = Color.FromArgb(168, 168, 168);
+    public Color DisabledBorderColor { get; set; } = Color.FromArgb(72, 72, 72);
+
+    public ThemedButton()
+    {
+        SetStyle(ControlStyles.OptimizedDoubleBuffer, true);
+    }
+
+    protected override void OnEnabledChanged(EventArgs e)
+    {
+        base.OnEnabledChanged(e);
+        Invalidate();
+    }
+
+    protected override void OnPaint(PaintEventArgs e)
+    {
+        if (Enabled)
+        {
+            base.OnPaint(e);
+            return;
+        }
+
+        e.Graphics.Clear(DisabledBackColor);
+        using var border = new Pen(DisabledBorderColor);
+        e.Graphics.DrawRectangle(border, 0, 0, Width - 1, Height - 1);
+        TextRenderer.DrawText(e.Graphics, Text, Font, ClientRectangle, DisabledForeColor,
+            TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter | TextFormatFlags.EndEllipsis);
+    }
+}
+
+public sealed class HelpPopover : Form, IMessageFilter
+{
+    readonly bool transient;
+    bool filterInstalled;
+    public HelpPopover(string text, Font ownerFont, Color background, Color foreground, Color border, Rectangle workArea, Point anchor, int autoCloseMilliseconds = 0)
+    {
+        transient = autoCloseMilliseconds > 0;
+        Text = "Setting help";
+        ShowInTaskbar = false;
+        FormBorderStyle = FormBorderStyle.None;
+        StartPosition = FormStartPosition.Manual;
+        AutoScaleMode = AutoScaleMode.Dpi;
+        KeyPreview = true;
+        BackColor = border;
+        Padding = new Padding(1);
+        var panel = new Panel { Dock = DockStyle.Fill, AutoScroll = true, BackColor = background, Padding = new Padding(12) };
+        var label = new Label
+        {
+            AutoSize = true,
+            Font = ownerFont,
+            ForeColor = foreground,
+            BackColor = background,
+            Text = BreakLongTokens(text),
+            UseMnemonic = false
+        };
+        int maxWidth = Math.Max(180, Math.Min(380, workArea.Width - 24));
+        int maxHeight = Math.Max(120, Math.Min(420, workArea.Height - 24));
+        label.MaximumSize = new Size(maxWidth - 26, 0);
+        panel.Controls.Add(label);
+        Controls.Add(panel);
+        var measured = TextRenderer.MeasureText(label.Text, label.Font, label.MaximumSize, TextFormatFlags.WordBreak | TextFormatFlags.TextBoxControl);
+        ClientSize = new Size(Math.Clamp(measured.Width + 30, 220, maxWidth), Math.Min(maxHeight, measured.Height + 28));
+        int x = anchor.X;
+        int y = anchor.Y + 5;
+        if (x + Width > workArea.Right)
+            x = workArea.Right - Width;
+        if (y + Height > workArea.Bottom)
+            y = anchor.Y - Height - 10;
+        x = Math.Max(workArea.Left, x);
+        y = Math.Max(workArea.Top, y);
+        Location = new Point(x, y);
+        KeyDown += (_, e) => { if (e.KeyCode == Keys.Escape) Close(); };
+        if (!transient)
+            Deactivate += (_, _) => Close();
+        if (transient)
+        {
+            var closeTimer = new System.Windows.Forms.Timer { Interval = autoCloseMilliseconds };
+            closeTimer.Tick += (_, _) => { closeTimer.Stop(); closeTimer.Dispose(); if (!IsDisposed) Close(); };
+            Shown += (_, _) => { Application.AddMessageFilter(this); filterInstalled = true; };
+            FormClosed += (_, _) =>
+            {
+                closeTimer.Dispose();
+                if (filterInstalled)
+                {
+                    Application.RemoveMessageFilter(this);
+                    filterInstalled = false;
+                }
+            };
+            closeTimer.Start();
+        }
+    }
+
+    protected override bool ShowWithoutActivation => transient;
+
+    public bool PreFilterMessage(ref Message m)
+    {
+        const int WmLeftButtonDown = 0x0201, WmRightButtonDown = 0x0204, WmMiddleButtonDown = 0x0207;
+        if (transient && (m.Msg is WmLeftButtonDown or WmRightButtonDown or WmMiddleButtonDown) && !Bounds.Contains(Cursor.Position))
+        {
+            if (IsHandleCreated && !IsDisposed)
+                BeginInvoke(Close);
+        }
+        return false;
+    }
+
+    static string BreakLongTokens(string text)
+    {
+        var words = text.Split(' ');
+        for (int i = 0; i < words.Length; i++)
+            if (words[i].Length > 48)
+                words[i] = string.Join("\u200B", Enumerable.Range(0, (words[i].Length + 47) / 48).Select(n => words[i].Substring(n * 48, Math.Min(48, words[i].Length - n * 48))));
+        return string.Join(" ", words);
+    }
+}
+
+public static class NativeTheme
+{
+    const int DwmUseImmersiveDarkMode = 20;
+    [DllImport("dwmapi.dll")] static extern int DwmSetWindowAttribute(IntPtr window, int attribute, ref int value, int size);
+    [DllImport("uxtheme.dll", CharSet = CharSet.Unicode)] static extern int SetWindowTheme(IntPtr window, string? subAppName, string? subIdList);
+
+    public static void Apply(Form form, bool dark)
+    {
+        if (!form.IsHandleCreated || SystemInformation.HighContrast)
+            return;
+        try
+        {
+            int enabled = dark ? 1 : 0;
+            DwmSetWindowAttribute(form.Handle, DwmUseImmersiveDarkMode, ref enabled, sizeof(int));
+        }
+        catch { }
+        ApplyChildren(form, dark);
+    }
+
+    static void ApplyChildren(Control control, bool dark)
+    {
+        if (control.IsHandleCreated)
+        {
+            try
+            {
+                string theme = dark && control is ComboBox ? "DarkMode_CFD" : dark ? "DarkMode_Explorer" : "Explorer";
+                SetWindowTheme(control.Handle, theme, null);
+            }
+            catch { }
+        }
+        foreach (Control child in control.Controls)
+            ApplyChildren(child, dark);
+    }
+}
