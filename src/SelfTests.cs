@@ -6,6 +6,33 @@ using System.Net.Http.Headers;
 namespace LlamaLauncher;
 public static class SelfTests
 {
+    public static int Dropdowns(string output)
+    {
+        Directory.CreateDirectory(output);
+        var store = new ConfigStore(Path.Combine(output, "data"), false);
+        var p = new Profile { Name = "Dropdown fixture" };
+        store.Value.Models.Add(p);
+        store.Value.ActiveId = p.Id;
+        var engine = new EngineManager(AppContext.BaseDirectory, store.Root);
+        var results = new List<object>();
+        try
+        {
+            foreach (int dpi in new[] { 96, 120, 144, 168, 192 })
+            {
+                using var form = new MainForm(store, engine, true);
+                form.DropdownsOnlyForTest(Path.Combine(output, "dpi-" + dpi), dpi);
+                results.Add(new { dpi, dropdowns = 16, themes = 3, passed = true });
+            }
+            File.WriteAllText(Path.Combine(output, "dropdown-results.json"), JsonSerializer.Serialize(results, new JsonSerializerOptions { WriteIndented = true }));
+            return 0;
+        }
+        catch (Exception ex)
+        {
+            results.Add(new { error = ex.ToString() });
+            File.WriteAllText(Path.Combine(output, "dropdown-results.json"), JsonSerializer.Serialize(results, new JsonSerializerOptions { WriteIndented = true }));
+            return 1;
+        }
+    }
     public static async Task<int> RepairFlashNext(string modelPath, string mtpPath)
     {
         var model = GgufInspector.Inspect(modelPath);

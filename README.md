@@ -1,4 +1,4 @@
-# llama.cpp Launcher 1.2.3
+# llama.cpp Launcher 1.2.4
 
 A Windows application for running local GGUF models with llama.cpp. CPU, CUDA and Vulkan engines are included in the installer. Model files and vendor GPU drivers are separate.
 
@@ -11,6 +11,8 @@ Fresh installations have an empty model list, LAN access and automatic update ch
 ## Cache controls
 
 K/V cache sliders and dropdowns remain editable when TurboQuant is enabled. Selecting an ordinary K/V value turns TurboQuant off and makes those ordinary values effective; the app displays the change. Save and restart a running server to apply it. Sliders support dragging, arrow keys, Home and End. Existing TurboQuant presets are retained for later use.
+
+Dropdown arrows and borders keep their hover highlight until the pointer leaves, including after native repaints and option changes. The arrow area follows the native button rectangle and scales with DPI; the editable GPU field remains separate. `LlamaLauncher.exe --dropdown-test <output-directory>` tests all 16 dropdowns in three themes at five DPI configurations using live rendering. It needs an interactive Windows desktop. It sends hover messages directly to its own non-activating test windows without moving the mouse pointer.
 
 ## Models and clients
 

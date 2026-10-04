@@ -230,7 +230,7 @@ public sealed class EngineManager
         {
             Timeout = Timeout.InfiniteTimeSpan
         };
-        http.DefaultRequestHeaders.UserAgent.ParseAdd("LlamaLauncher/1.2.3");
+        http.DefaultRequestHeaders.UserAgent.ParseAdd("LlamaLauncher/1.2.4");
         http.DefaultRequestHeaders.Accept.ParseAdd("application/vnd.github+json");
         return http;
     }

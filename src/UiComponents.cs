@@ -154,14 +154,47 @@ public sealed class ThemedScrollHost : Control
 public sealed class ThemedComboBox : ComboBox
 {
     const int WmPaint = 0x000F, WmPrint = 0x0317, WmPrintClient = 0x0318;
+    [DllImport("user32.dll")] static extern int GetSystemMetricsForDpi(int metric, uint dpi);
+    [StructLayout(LayoutKind.Sequential)]
+    struct NativeRect { public int Left, Top, Right, Bottom; }
+    [StructLayout(LayoutKind.Sequential)]
+    struct ComboInfo
+    {
+        public int Size;
+        public NativeRect Item, Button;
+        public int ButtonState;
+        public IntPtr Combo, Edit, List;
+    }
+    [DllImport("user32.dll")] static extern bool GetComboBoxInfo(IntPtr window, ref ComboInfo info);
     public Color ChromeBackColor { get; set; } = Color.FromArgb(48, 48, 48);
     public Color ChromeForeColor { get; set; } = Color.FromArgb(210, 210, 210);
     public Color ChromeBorderColor { get; set; } = Color.FromArgb(76, 76, 76);
+    public Color ChromeHoverBackColor { get; set; } = Color.FromArgb(62, 62, 62);
+    public Color ChromeHoverForeColor { get; set; } = Color.FromArgb(230, 230, 230);
+    public Color ChromeHoverBorderColor { get; set; } = Color.FromArgb(104, 104, 104);
+    bool mouseOver;
+    internal Rectangle ChromeButtonBounds
+    {
+        get
+        {
+            int width = Math.Clamp(GetSystemMetricsForDpi(21, (uint)DeviceDpi) + 2, 3, Math.Max(3, ClientSize.Width));
+            int left = Math.Max(0, ClientSize.Width - width);
+            var native = new ComboInfo { Size = Marshal.SizeOf<ComboInfo>() };
+            if (IsHandleCreated && GetComboBoxInfo(Handle, ref native) && native.Button.Right > native.Button.Left
+                && native.Button.Left >= 1 && native.Button.Right <= ClientSize.Width)
+                left = DropDownStyle == ComboBoxStyle.DropDown ? native.Button.Left - 1 : Math.Min(left, native.Button.Left - 1);
+            return new Rectangle(left, 1, Math.Max(1, ClientSize.Width - left - 1), Math.Max(1, ClientSize.Height - 2));
+        }
+    }
 
     protected override void WndProc(ref Message m)
     {
         base.WndProc(ref m);
-        if (m.Msg == WmPaint)
+        // Native hover/focus/button messages can repaint chrome directly, without
+        // WM_PAINT. Apply our palette after the native control handles them too.
+        if (IsHandleCreated && !IsDisposed && !Disposing &&
+            m.Msg is WmPaint or 0x0200 or 0x02A3 or 0x0201 or 0x0202 or 0x0007 or 0x0008 or 0x0085 or 0x000A or 0x031A
+                or 0x000C or 0x014E or 0x014F)
         {
             using var graphics = Graphics.FromHwnd(Handle);
             DrawChrome(graphics);
@@ -173,13 +206,39 @@ public sealed class ThemedComboBox : ComboBox
         }
     }
 
+    protected override void OnMouseEnter(EventArgs e)
+    {
+        mouseOver = true;
+        base.OnMouseEnter(e);
+        RefreshChrome();
+    }
+
+    protected override void OnMouseLeave(EventArgs e)
+    {
+        mouseOver = false;
+        base.OnMouseLeave(e);
+        RefreshChrome();
+    }
+
+    void RefreshChrome()
+    {
+        if (!IsHandleCreated || IsDisposed || Disposing) return;
+        using var graphics = Graphics.FromHwnd(Handle);
+        DrawChrome(graphics);
+    }
+
     void DrawChrome(Graphics graphics)
     {
-        int buttonWidth = Math.Min(22, Math.Max(18, SystemInformation.VerticalScrollBarWidth + 2));
-        var button = new Rectangle(Math.Max(0, ClientSize.Width - buttonWidth), 1, buttonWidth - 1, Math.Max(0, ClientSize.Height - 2));
-        using var background = new SolidBrush(ChromeBackColor);
-        using var border = new Pen(ChromeBorderColor);
-        using var arrow = new Pen(ChromeForeColor, 1.4f) { StartCap = LineCap.Round, EndCap = LineCap.Round };
+        if (ClientSize.Width < 3 || ClientSize.Height < 3) return;
+        // Match the metric used by WinForms' flat combo adapter. A fixed 22px
+        // overlay leaves native button pixels exposed on monitors above 125%.
+        // Use the native rectangle to keep the editable GPU field's child window
+        // outside the themed arrow area; painting over that child causes flicker.
+        var button = ChromeButtonBounds;
+        bool highlighted = Enabled && (mouseOver || DroppedDown);
+        using var background = new SolidBrush(highlighted ? ChromeHoverBackColor : ChromeBackColor);
+        using var border = new Pen(highlighted ? ChromeHoverBorderColor : ChromeBorderColor);
+        using var arrow = new Pen(highlighted ? ChromeHoverForeColor : ChromeForeColor, 1.4f) { StartCap = LineCap.Round, EndCap = LineCap.Round };
         graphics.FillRectangle(background, button);
         graphics.DrawLine(border, button.Left, button.Top, button.Left, button.Bottom);
         graphics.DrawRectangle(border, 0, 0, Math.Max(0, ClientSize.Width - 1), Math.Max(0, ClientSize.Height - 1));

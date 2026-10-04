@@ -6,6 +6,8 @@ namespace LlamaLauncher;
 public sealed class MainForm : Form
 {
     readonly ConfigStore store; readonly EngineManager engine; readonly RuntimeManager runtime;
+    readonly bool testMode;
+    protected override bool ShowWithoutActivation => testMode;
     Hardware hardware = new(); ModelInfo? info; Probe? probe; string backend = "Detecting…"; bool loading = true, busy, closing, unsaved, restartRequired;
     readonly ThemedComboBox models = new(), theme = new(), acceleration = new(), cacheK = new(), cacheV = new(), gpu = new(), backendChoice = new(), runtimeChoice = new(), effort = new(), ngram = new(), memorySafety = new(), customAction = new(), defaultMemorySafety = new(), turboPreset = new(), turboK = new(), turboV = new();
     readonly ThemedNumericUpDown context = new(), threads = new(), batch = new(), ubatch = new(), draft = new(), draftPMin = new(), temperature = new(), cpuMoeLayers = new(), workingSetLimit = new(), port = new(), customVramReserve = new(), customRamReserve = new();
@@ -33,6 +35,7 @@ public sealed class MainForm : Form
     {
         this.store = store;
         this.engine = engine;
+        this.testMode = testMode;
         runtime = new(store, engine);
         Text = "llama.cpp Launcher";
         Font = new Font("Segoe UI", 9.75f);
@@ -1384,6 +1387,9 @@ public sealed class MainForm : Form
                 themedCombo.ChromeBackColor = inputColor;
                 themedCombo.ChromeForeColor = secondaryColor;
                 themedCombo.ChromeBorderColor = borderColor;
+                themedCombo.ChromeHoverBackColor = SystemInformation.HighContrast ? SystemColors.Highlight : dark ? Color.FromArgb(62, 62, 62) : Color.FromArgb(232, 232, 232);
+                themedCombo.ChromeHoverForeColor = SystemInformation.HighContrast ? SystemColors.HighlightText : foregroundColor;
+                themedCombo.ChromeHoverBorderColor = SystemInformation.HighContrast ? SystemColors.Highlight : accentColor;
                 themedCombo.Invalidate();
             }
             if (c is ThemedNumericUpDown themedNumber)
@@ -1488,6 +1494,86 @@ public sealed class MainForm : Form
         }
         runtime.Dispose();
         BeginInvoke(Close);
+    }
+    internal void DropdownsOnlyForTest(string directory, int dpi)
+    {
+        loading = true;
+        foreach (var p in store.Value.Models) models.Items.Add(p);
+        models.SelectedItem = store.Value.Models.FirstOrDefault(p => p.Id == store.Value.ActiveId);
+        LoadProfile();
+        loading = false;
+        Show();
+        VerifyDropdownsForTest(directory, dpi);
+    }
+    void VerifyDropdownsForTest(string directory, int dpi)
+    {
+        var all = new[] { models, theme, cacheK, cacheV, effort, gpu, memorySafety, customAction,
+            turboPreset, turboK, turboV, acceleration, ngram, runtimeChoice, backendChoice, defaultMemorySafety };
+        string savedTheme = store.Value.Theme;
+        bool wasLoading = loading;
+        bool timerEnabled = timer.Enabled;
+        timer.Stop();
+        loading = true;
+        try
+        {
+            foreach (string palette in new[] { "Dark", "Light", "System" })
+            {
+                store.Value.Theme = palette;
+                theme.SelectedItem = palette;
+                ApplyTheme();
+                foreach (var combo in all)
+                {
+                    var parent = combo.Parent!;
+                    int index = parent.Controls.GetChildIndex(combo);
+                    var cell = parent is TableLayoutPanel table ? table.GetCellPosition(combo) : default;
+                    var bounds = combo.Bounds;
+                    var anchor = combo.Anchor;
+                    var dock = combo.Dock;
+                    bool enabled = combo.Enabled;
+                    var deviceDpi = typeof(Control).GetField("_deviceDpi", System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic)!;
+                    int originalDpi = combo.DeviceDpi;
+                    using var host = new DropdownRenderingTests.TestHost { Text = "Dropdown regression test", ShowInTaskbar = false, AutoScaleMode = AutoScaleMode.None,
+                        StartPosition = FormStartPosition.Manual, Location = new Point(20, 20), ClientSize = new Size(combo.Width + 40, combo.Height + 50), BackColor = windowColor };
+                    parent.SuspendLayout();
+                    try
+                    {
+                        combo.Dock = DockStyle.None;
+                        combo.Anchor = AnchorStyles.Top | AnchorStyles.Left;
+                        host.Controls.Add(combo);
+                        combo.Bounds = new Rectangle(new Point(20, 15), bounds.Size);
+                        combo.Enabled = true;
+                        host.Show();
+                        NativeTheme.Apply(host, inputColor.GetBrightness() < .5f);
+                        deviceDpi.SetValue(combo, dpi);
+                        combo.Width++;
+                        combo.Width--;
+                        Application.DoEvents();
+                        DropdownRenderingTests.Verify(combo, palette + "-" + Array.IndexOf(all, combo), directory);
+                    }
+                    finally
+                    {
+                        combo.DroppedDown = false;
+                        deviceDpi.SetValue(combo, originalDpi);
+                        if (parent is TableLayoutPanel originalTable) originalTable.Controls.Add(combo, cell.Column, cell.Row);
+                        else parent.Controls.Add(combo);
+                        parent.Controls.SetChildIndex(combo, index);
+                        combo.Dock = dock;
+                        combo.Anchor = anchor;
+                        combo.Bounds = bounds;
+                        combo.Enabled = enabled;
+                        parent.ResumeLayout();
+                    }
+                }
+            }
+        }
+        finally
+        {
+            store.Value.Theme = savedTheme;
+            theme.SelectedItem = savedTheme;
+            ApplyTheme();
+            loading = wasLoading;
+            if (timerEnabled) timer.Start();
+        }
     }
     void VerifyCacheInteractionForTest()
     {
@@ -1601,6 +1687,7 @@ public sealed class MainForm : Form
         foreach (var pair in fonts)
             pair.Key.Font = new Font(pair.Value.FontFamily, pair.Value.Size * fontScale, pair.Value.Style);
         Size = new Size((int)(900 * scale), (int)(780 * scale));
+        VerifyDropdownsForTest(Path.Combine(dir, "dropdowns-" + scale), (int)Math.Round(96 * scale));
         VerifyCacheInteractionForTest();
         foreach (TabPage page in tabs.TabPages)
         {

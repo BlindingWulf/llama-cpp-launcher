@@ -14,6 +14,8 @@ internal static class Program
             catch { return 1; }
         }
         ApplicationConfiguration.Initialize();
+        if (args.Length == 2 && args[0] == "--dropdown-test")
+            return SelfTests.Dropdowns(args[1]);
         if (args.Length == 3 && args[0] == "--ownership-host")
             return SelfTests.OwnershipHost(args[1], args[2]).GetAwaiter().GetResult();
         if (args.Length == 3 && args[0] == "--detach-host")
