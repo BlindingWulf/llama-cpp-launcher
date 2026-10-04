@@ -1,0 +1,17 @@
+<Wix xmlns="http://wixtoolset.org/schemas/v4/wxs">
+ <Package Name="llama.cpp Launcher Rust" Manufacturer="llama.cpp Launcher" Version="2.0.1" UpgradeCode="FC3A168D-E3D1-4BD4-9BEF-09902990F08D" Scope="perUser" Compressed="yes">
+  <MajorUpgrade AllowSameVersionUpgrades="yes" DowngradeErrorMessage="A newer Rust launcher is already installed."/>
+  <MediaTemplate EmbedCab="yes" CompressionLevel="high"/>
+  <StandardDirectory Id="LocalAppDataFolder"><Directory Id="ProgramsFolder" Name="Programs"><Directory Id="INSTALLFOLDER" Name="LlamaLauncherRust"/></Directory></StandardDirectory>
+  <StandardDirectory Id="ProgramMenuFolder"><Directory Id="AppMenuFolder" Name="llama.cpp Launcher Rust"/></StandardDirectory>
+  <Feature Id="Main" Title="llama.cpp Launcher Rust" Level="1">
+   <ComponentGroupRef Id="ApplicationFiles"/>
+   <Component Directory="AppMenuFolder" Guid="AA9E76BF-14E6-4FB8-8482-381ED00F5094">
+    <Shortcut Id="StartMenuShortcut" Name="llama.cpp Launcher Rust" Target="[INSTALLFOLDER]LlamaLauncherRust.exe" WorkingDirectory="INSTALLFOLDER"/>
+    <RegistryValue Root="HKCU" Key="Software\LlamaLauncherRust" Name="Installed" Type="integer" Value="1" KeyPath="yes"/>
+    <RemoveFolder Id="RemoveAppMenu" On="uninstall"/>
+   </Component>
+  </Feature>
+  <ComponentGroup Id="ApplicationFiles" Directory="INSTALLFOLDER"><Files Include="$(var.PublishDir)\**"/></ComponentGroup>
+ </Package>
+</Wix>

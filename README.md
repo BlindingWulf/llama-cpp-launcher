@@ -1,5 +1,7 @@
 # llama.cpp Launcher 1.2.4
 
+The native Rust rewrite is available in [rust/README.md](rust/README.md). It has a separate installer and settings directory, with background verification described in [rust/ACCEPTANCE.md](rust/ACCEPTANCE.md). The established C# 1.2.4 edition remains available alongside it.
+
 A Windows application for running local GGUF models with llama.cpp. CPU, CUDA and Vulkan engines are included in the installer. Model files and vendor GPU drivers are separate.
 
 ## Install
