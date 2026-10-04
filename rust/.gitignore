@@ -1,0 +1,5 @@
+/target/
+/dist/
+/publish/
+/.test-output/
+/.wix/
