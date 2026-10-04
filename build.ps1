@@ -76,11 +76,12 @@ if(Test-Path -LiteralPath $archive){Remove-Item -LiteralPath $archive}
 $zip=[IO.Compression.ZipFile]::Open($archive,[IO.Compression.ZipArchiveMode]::Create)
 try{
     $files=@(Get-Item README.md,LICENSE,.gitignore,.editorconfig,build.ps1,dependencies.lock.json,docs\INSTALL.md)
-    $files+=@(Get-ChildItem src,installer,licenses,tests,assets,scripts,patches -File -Recurse | Where-Object {$_.FullName -notmatch '\\(bin|obj)\\' -and $_.Extension -notin '.gguf','.pdb'})
+    $sourceDirectories=@('src','installer','licenses','tests','assets','scripts','patches')|Where-Object {Test-Path -LiteralPath $_}
+    $files+=@(Get-ChildItem $sourceDirectories -File -Recurse | Where-Object {$_.FullName -notmatch '\\(bin|obj)\\' -and $_.Extension -notin '.gguf','.pdb'})
     foreach($file in $files){$relative=[IO.Path]::GetRelativePath($PSScriptRoot,$file.FullName).Replace('\','/');[IO.Compression.ZipFileExtensions]::CreateEntryFromFile($zip,$file.FullName,$relative,[IO.Compression.CompressionLevel]::Optimal)|Out-Null}
 }finally{$zip.Dispose()}
 $installed=(Get-ChildItem $releaseStage -File -Recurse|Measure-Object Length -Sum).Sum
-$report=@("llama.cpp Launcher build report","Application version: 1.2.2","Recovery engine: b10549 / b2e5e9b28; CPU, CUDA 13.3, Vulkan x64","Experimental engine: b10726 / 407f3237; Flash-Next, combined speculation, native TurboQuant, CUDA 13.3 sm_120a",".NET runtime: 8.0.28 (self-contained); SDK 8.0.425","Installer: WiX 5.0.2, SHA-256 verified .NET Framework setup host","Build: pwsh -File build.ps1","Installed payload bytes: $installed","Installed payload MiB: $([math]::Round($installed/1MB,2))")
+$report=@("llama.cpp Launcher build report","Application version: 1.2.3","Recovery engine: b10549 / b2e5e9b28; CPU, CUDA 13.3, Vulkan x64","Experimental engine: b10726 / 407f3237; Flash-Next, combined speculation, native TurboQuant, CUDA 13.3 sm_120a",".NET runtime: 8.0.28 (self-contained); SDK 8.0.425","Installer: WiX 5.0.2, SHA-256 verified .NET Framework setup host","Build: pwsh -File build.ps1","Installed payload bytes: $installed","Installed payload MiB: $([math]::Round($installed/1MB,2))")
 foreach($name in @('Setup.exe','source.zip')){if(Test-Path "dist\$name"){$item=Get-Item "dist\$name";$report+="$name bytes: $($item.Length)";$report+="$name SHA-256: $((Get-FileHash $item.FullName -Algorithm SHA256).Hash)"}}
 $report+='';$report+='Release packaging: fresh staging directory; allowlisted payload; no saved settings, keys, model profiles, logs or screenshots.'
 $report+='Fresh launch: LAN off, update checks off, no auto-import, newly generated API key.'
@@ -99,11 +100,11 @@ New-Item -ItemType Directory -Path $shareStage|Out-Null
 Copy-Item dist\Setup.exe,dist\source.zip,dist\build-report.txt,docs\INSTALL.md -Destination $shareStage
 $checksums=Get-ChildItem -LiteralPath $shareStage -File|Sort-Object Name|ForEach-Object {"$((Get-FileHash -LiteralPath $_.FullName -Algorithm SHA256).Hash)  $($_.Name)"}
 $checksums|Set-Content (Join-Path $shareStage 'SHA256SUMS.txt')
-$shareDestination=Join-Path $PSScriptRoot 'dist\clean-release-1.2.2'
+$shareDestination=Join-Path $PSScriptRoot 'dist\clean-release-1.2.3'
 if(Test-Path -LiteralPath $shareDestination){
     if((Get-Item -LiteralPath $shareDestination).Attributes -band [IO.FileAttributes]::ReparsePoint){throw 'Share output must not be a link.'}
-    if([IO.Path]::GetFullPath($shareDestination) -ne (Join-Path $PSScriptRoot 'dist\clean-release-1.2.2')){throw 'Unexpected share path.'}
+    if([IO.Path]::GetFullPath($shareDestination) -ne (Join-Path $PSScriptRoot 'dist\clean-release-1.2.3')){throw 'Unexpected share path.'}
     Move-Item -LiteralPath $shareDestination -Destination (Join-Path $PSScriptRoot ('.tools\share-before-clean-'+[Guid]::NewGuid().ToString('N')))
 }
 Move-Item -LiteralPath $shareStage -Destination $shareDestination
-Write-Output 'Build complete: dist\clean-release-1.2.2 (share only this folder).'
+Write-Output 'Build complete: dist\clean-release-1.2.3 (share only this folder).'

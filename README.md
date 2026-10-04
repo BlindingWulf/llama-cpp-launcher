@@ -1,4 +1,4 @@
-# llama.cpp Launcher 1.2.2
+# llama.cpp Launcher 1.2.3
 
 A Windows application for running local GGUF models with llama.cpp. CPU, CUDA and Vulkan engines are included in the installer. Model files and vendor GPU drivers are separate.
 
@@ -7,6 +7,10 @@ A Windows application for running local GGUF models with llama.cpp. CPU, CUDA an
 Download `Setup.exe` from this repository's Releases and run it on Windows 10 22H2 or Windows 11 x64. See [installation instructions](docs/INSTALL.md). The application includes its .NET runtime; the installer includes the Microsoft Visual C++ prerequisite. The installer is unsigned.
 
 Fresh installations have an empty model list, LAN access and automatic update checks disabled, and a new locally generated API key. Setup does not create firewall rules or configure another application. Existing settings on the target device are retained during upgrade. This repository contains no saved profiles, credentials, network configuration, models, logs, or private build history.
+
+## Cache controls
+
+K/V cache sliders and dropdowns remain editable when TurboQuant is enabled. Selecting an ordinary K/V value turns TurboQuant off and makes those ordinary values effective; the app displays the change. Save and restart a running server to apply it. Sliders support dragging, arrow keys, Home and End. Existing TurboQuant presets are retained for later use.
 
 ## Models and clients
 

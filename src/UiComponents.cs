@@ -273,6 +273,7 @@ public sealed class CompactTrackBar : Control
     int value;
     bool dragging;
     public event EventHandler? ValueChanged;
+    public event EventHandler? ValueCommitted;
     public int Minimum { get => minimum; set { minimum = value; Value = this.value; } }
     public int Maximum { get => maximum; set { maximum = Math.Max(minimum + 1, value); Value = this.value; } }
     public int Value
@@ -327,9 +328,12 @@ public sealed class CompactTrackBar : Control
     protected override void OnMouseDown(MouseEventArgs e)
     {
         base.OnMouseDown(e);
+        if (e.Button != MouseButtons.Left || !Enabled) return;
         Focus();
         dragging = true;
+        Capture = true;
         SetFromX(e.X);
+        ValueCommitted?.Invoke(this, EventArgs.Empty);
     }
 
     protected override void OnMouseMove(MouseEventArgs e)
@@ -342,8 +346,18 @@ public sealed class CompactTrackBar : Control
     protected override void OnMouseUp(MouseEventArgs e)
     {
         dragging = false;
+        Capture = false;
         base.OnMouseUp(e);
     }
+
+    protected override void OnMouseCaptureChanged(EventArgs e)
+    {
+        if (!Capture) dragging = false;
+        base.OnMouseCaptureChanged(e);
+    }
+
+    protected override bool IsInputKey(Keys keyData) => (keyData & Keys.KeyCode) is
+        Keys.Left or Keys.Right or Keys.Up or Keys.Down or Keys.Home or Keys.End || base.IsInputKey(keyData);
 
     protected override void OnKeyDown(KeyEventArgs e)
     {
@@ -351,6 +365,7 @@ public sealed class CompactTrackBar : Control
         else if (e.KeyCode is Keys.Right or Keys.Up) { Value++; e.Handled = true; }
         else if (e.KeyCode == Keys.Home) { Value = Minimum; e.Handled = true; }
         else if (e.KeyCode == Keys.End) { Value = Maximum; e.Handled = true; }
+        if (e.Handled) ValueCommitted?.Invoke(this, EventArgs.Empty);
         base.OnKeyDown(e);
     }
 

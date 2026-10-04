@@ -8,7 +8,7 @@
     <ApplicationManifest>app.manifest</ApplicationManifest>
     <AssemblyName>LlamaLauncher</AssemblyName>
     <ApplicationIcon>..\assets\launcher.ico</ApplicationIcon>
-    <Version>1.2.2</Version>
+    <Version>1.2.3</Version>
     <DebugType>none</DebugType>
     <ApplicationHighDpiMode>PerMonitorV2</ApplicationHighDpiMode>
     <RestorePackagesWithLockFile>true</RestorePackagesWithLockFile>

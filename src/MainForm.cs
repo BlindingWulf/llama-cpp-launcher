@@ -88,10 +88,12 @@ public sealed class MainForm : Form
         foreach (var c in new Control[] { threads, batch, ubatch, draft, draftPMin, temperature, cpuMoeLayers, workingSetLimit, port, customVramReserve, customRamReserve })
             ((NumericUpDown)c).ValueChanged += (_, _) => Changed();
         context.ValueChanged += (_, _) => { if (!loading) { SyncContextSlider(); Changed(); } };
-        foreach (var c in new[] { cacheK, cacheV, gpu, acceleration, effort, ngram, customAction, turboPreset, turboK, turboV })
+        foreach (var c in new[] { gpu, acceleration, effort, ngram, customAction, turboPreset, turboK, turboV })
             c.SelectedIndexChanged += (_, _) => Changed();
-        cacheK.SelectedIndexChanged += (_, _) => { if (!loading) SyncCacheSlider(cacheK, cacheKSlider); };
-        cacheV.SelectedIndexChanged += (_, _) => { if (!loading) SyncCacheSlider(cacheV, cacheVSlider); };
+        cacheK.SelectedIndexChanged += (_, _) => CacheChanged(cacheK, cacheKSlider);
+        cacheV.SelectedIndexChanged += (_, _) => CacheChanged(cacheV, cacheVSlider);
+        cacheK.SelectionChangeCommitted += (_, _) => CacheChanged(cacheK, cacheKSlider);
+        cacheV.SelectionChangeCommitted += (_, _) => CacheChanged(cacheV, cacheVSlider);
         memorySafety.SelectedIndexChanged += MemorySafetyChanged;
         memorySafety.SelectionChangeCommitted += (_, _) => ShowPolicyNotice(memorySafety, memorySafety.Text, false);
         defaultMemorySafety.SelectedIndexChanged += DefaultMemorySafetyChanged;
@@ -109,6 +111,8 @@ public sealed class MainForm : Form
         contextSlider.ValueChanged += (_, _) => { if (!loading && contextStops.Count > 0) context.Value = Math.Clamp(contextStops[contextSlider.Value], (int)context.Minimum, (int)context.Maximum); };
         cacheKSlider.ValueChanged += (_, _) => { if (!loading) cacheK.SelectedItem = cacheTypes[cacheKSlider.Value]; };
         cacheVSlider.ValueChanged += (_, _) => { if (!loading) cacheV.SelectedItem = cacheTypes[cacheVSlider.Value]; };
+        cacheKSlider.ValueCommitted += (_, _) => CacheChanged(cacheK, cacheKSlider);
+        cacheVSlider.ValueCommitted += (_, _) => CacheChanged(cacheV, cacheVSlider);
         runtime.Changed += () => { if (IsHandleCreated && !IsDisposed) BeginInvoke(() => { UpdateStatus(); if (Selected != null && info != null) RefreshEstimates(); }); };
         timer.Tick += (_, _) => { UpdateStatus(); if (tabs.SelectedIndex == 3) { var current = runtime.LogText; if (logs.Text != current) { logs.Text = current; logs.SelectionStart = logs.TextLength; logs.ScrollToCaret(); } } };
         timer.Start();
@@ -470,8 +474,8 @@ public sealed class MainForm : Form
         Combo(cacheV, cacheTypes, width: 118);
         ConfigureCacheSlider(cacheKSlider, "K cache precision");
         ConfigureCacheSlider(cacheVSlider, "V cache precision");
-        SliderRow(memoryColumn, "K cache", cacheKSlider, cacheK, "The discrete slider and dropdown edit the same K-cache setting. Lower precision reduces KV memory; supported combinations still depend on the selected model and backend.");
-        SliderRow(memoryColumn, "V cache", cacheVSlider, cacheV, "The discrete slider and dropdown edit the same V-cache setting. Imported types remain available in the dropdown and are never changed merely by opening this page.");
+        SliderRow(memoryColumn, "K cache", cacheKSlider, cacheK, "The slider and dropdown edit the same K-cache setting. Choosing an ordinary cache type turns TurboQuant off so your selected K/V values become effective. Lower precision reduces KV memory; supported combinations depend on the model and backend.");
+        SliderRow(memoryColumn, "V cache", cacheVSlider, cacheV, "The slider and dropdown edit the same V-cache setting. Choosing an ordinary cache type turns TurboQuant off so your selected K/V values become effective. Imported types are preserved when opening this page. Restart a running server to apply changes.");
         BuildTurboQuantPanel();
         Add(memoryColumn, turboPanel);
         Combo(memorySafety, MemoryPolicies.Names, width: 116);
@@ -924,6 +928,22 @@ public sealed class MainForm : Form
         UpdateConditionalControls();
         RefreshEstimates();
     }
+    void CacheChanged(ComboBox combo, CompactTrackBar slider)
+    {
+        if (loading) return;
+        bool wasTurbo = turboEnabled.Checked;
+        if (wasTurbo)
+        {
+            loading = true;
+            try { turboEnabled.Checked = false; }
+            finally { loading = false; }
+        }
+        SyncCacheSlider(combo, slider);
+        Changed();
+        if (wasTurbo)
+            notice.Text = "TurboQuant turned off; ordinary K/V cache values are selected. " +
+                (runtime.Active ? "Save and Restart to apply." : "Save to keep these settings.");
+    }
     void MemorySafetyChanged(object? sender, EventArgs e)
     {
         if (loading || Selected == null || string.IsNullOrWhiteSpace(memorySafety.Text))
@@ -1046,7 +1066,6 @@ public sealed class MainForm : Form
         draftModel.Enabled = mtpActive;
         ngram.Enabled = true;
         bool turboVisible = showTurbo.Checked;
-        bool turboActive = turboVisible && turboEnabled.Checked;
         bool flashNext = info?.Architecture.Equals("qwen4exp", StringComparison.OrdinalIgnoreCase) == true;
         turboPanel.Visible = turboVisible;
         turboEnabled.Enabled = runtimeChoice.Text == EngineManager.FlashNextRuntime;
@@ -1056,8 +1075,8 @@ public sealed class MainForm : Form
         turboCustomPanel.Visible = turboVisible && turboPreset.Text == "Custom";
         turboK.Enabled = turboCustomPanel.Visible && !flashNext;
         turboV.Enabled = turboCustomPanel.Visible;
-        cacheK.Enabled = cacheV.Enabled = !turboActive;
-        cacheKSlider.Enabled = cacheVSlider.Enabled = !turboActive;
+        cacheK.Enabled = cacheV.Enabled = true;
+        cacheKSlider.Enabled = cacheVSlider.Enabled = true;
         customMemoryPanel.Visible = memorySafety.Text == "Custom";
         cpuMoeLayers.Enabled = workingSetLimit.Enabled = moeCache.Enabled = cpuMoe.Checked && flashNext;
     }
@@ -1470,6 +1489,78 @@ public sealed class MainForm : Form
         runtime.Dispose();
         BeginInvoke(Close);
     }
+    void VerifyCacheInteractionForTest()
+    {
+        if (Selected == null || info == null) throw new InvalidOperationException("Cache interaction test needs a model.");
+        var p = Selected;
+        var savedOptions = p.Options.Clone();
+        bool savedTurbo = p.TurboQuantEnabled, savedShow = store.Value.ShowTurboQuantControls;
+        string savedRuntime = p.RuntimeId, savedNotice = notice.Text;
+        bool savedUnsaved = unsaved, savedRestart = restartRequired;
+        void Assert(bool condition, string message) { if (!condition) throw new InvalidOperationException("Cache interaction: " + message); }
+        void EnableTurbo()
+        {
+            loading = true;
+            showTurbo.Checked = true;
+            runtimeChoice.SelectedItem = EngineManager.FlashNextRuntime;
+            turboEnabled.Checked = true;
+            p.RuntimeId = EngineManager.FlashNextRuntime;
+            p.TurboQuantEnabled = true;
+            loading = false;
+            UpdateConditionalControls();
+        }
+        void Invoke(Control control, string method, object argument) => control.GetType().GetMethod(method,
+            System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic)!.Invoke(control, new[] { argument });
+        try
+        {
+            foreach (var (combo, slider, option) in new[] { (cacheK, cacheKSlider, "CacheK"), (cacheV, cacheVSlider, "CacheV") })
+            {
+                for (int i = 0; i < cacheTypes.Length; i++)
+                {
+                    EnableTurbo();
+                    Assert(combo.Enabled && slider.Enabled, option + " must remain editable with TurboQuant enabled");
+                    combo.DroppedDown = true;
+                    Application.DoEvents();
+                    Assert(combo.DroppedDown, option + " dropdown must open");
+                    combo.SelectedItem = cacheTypes[i];
+                    Invoke(combo, "OnSelectionChangeCommitted", EventArgs.Empty);
+                    combo.DroppedDown = false;
+                    Assert(slider.Value == i && p.Options.S(option) == cacheTypes[i], option + " dropdown must update slider and profile");
+                    Assert(!p.TurboQuantEnabled && !Arguments.EffectiveCache(p, info).TurboQuant, "ordinary dropdown selection must become effective");
+                    EnableTurbo();
+                    int x = 7 + (int)Math.Round((slider.Width - 15d) * i / (cacheTypes.Length - 1));
+                    Invoke(slider, "OnMouseDown", new MouseEventArgs(MouseButtons.Left, 1, x, slider.Height / 2, 0));
+                    Invoke(slider, "OnMouseUp", new MouseEventArgs(MouseButtons.Left, 1, x, slider.Height / 2, 0));
+                    Assert(combo.Text == cacheTypes[i] && p.Options.S(option) == cacheTypes[i] && !p.TurboQuantEnabled,
+                        option + " mouse selection must work even at its existing value");
+                }
+                foreach (var (keyCode, expected) in new[] { (Keys.Home, 0), (Keys.Right, 1), (Keys.End, cacheTypes.Length - 1), (Keys.Left, cacheTypes.Length - 2) })
+                {
+                    EnableTurbo();
+                    bool inputKey = (bool)slider.GetType().GetMethod("IsInputKey", System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic)!.Invoke(slider, new object[] { keyCode })!;
+                    Assert(inputKey, "slider must receive navigation key " + keyCode);
+                    Invoke(slider, "OnKeyDown", new KeyEventArgs(keyCode));
+                    Assert(combo.Text == cacheTypes[expected] && !p.TurboQuantEnabled, option + " keyboard selection must become effective");
+                }
+            }
+            store.Save();
+            var reloaded = new ConfigStore(store.Root, false).Value.Models.Single(x => x.Id == p.Id);
+            Assert(reloaded.Options.S("CacheK") == cacheK.Text && reloaded.Options.S("CacheV") == cacheV.Text && !reloaded.TurboQuantEnabled,
+                "edited cache values and ordinary mode must survive reload");
+        }
+        finally
+        {
+            p.Options = savedOptions;
+            p.RuntimeId = savedRuntime;
+            p.TurboQuantEnabled = savedTurbo;
+            store.Value.ShowTurboQuantControls = savedShow;
+            LoadProfile();
+            notice.Text = savedNotice;
+            unsaved = savedUnsaved;
+            restartRequired = savedRestart;
+            store.Save();
+        }
+    }
     // Test harness uses actual control layout and rendering at each scale, without changing OS settings.
     internal void RenderForTest(string dir, float scale)
     {
@@ -1510,6 +1601,7 @@ public sealed class MainForm : Form
         foreach (var pair in fonts)
             pair.Key.Font = new Font(pair.Value.FontFamily, pair.Value.Size * fontScale, pair.Value.Style);
         Size = new Size((int)(900 * scale), (int)(780 * scale));
+        VerifyCacheInteractionForTest();
         foreach (TabPage page in tabs.TabPages)
         {
             tabs.SelectedTab = page;
