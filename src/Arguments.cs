@@ -115,6 +115,12 @@ public static class Arguments
         Add("--threads", o.I("Threads"));
         Add("--threads-batch", o.I("ThreadsBatch", o.I("Threads")));
         Add("--parallel", o.I("ParallelSlots", 1));
+        if (o.B("ContextCacheInRam"))
+        {
+            if (!capabilities.HasFlag("--no-kv-offload"))
+                throw new ArgumentException("The selected llama.cpp runtime does not support keeping the context cache in RAM.");
+            Add("--no-kv-offload");
+        }
         if (p.Legacy || m.Reasoning)
             Add("--reasoning", o.B("Thinking") ? "on" : "off");
         if (!p.Legacy)
@@ -146,6 +152,11 @@ public static class Arguments
             if (o.B("PreserveThinking"))
                 Add("--reasoning-preserve");
         }
+        // Upstream llama.cpp now preserves reasoning in history by default (b11xxx+). Clients can
+        // still request thinking per call on a non-thinking profile, so state "off" explicitly.
+        if ((p.Legacy || m.Reasoning) && !(o.B("Thinking") && o.B("PreserveThinking"))
+            && capabilities.HasFlag("--no-reasoning-preserve"))
+            Add("--no-reasoning-preserve");
         if (!string.IsNullOrWhiteSpace(o.S("ChatTemplate")))
         {
             if (!File.Exists(o.S("ChatTemplate")))
@@ -163,9 +174,13 @@ public static class Arguments
                 throw new ArgumentException("Flash-Next MTP requires the separate MTP-head GGUF. Select the verified head under Advanced; Force MTP cannot manufacture draft layers inside the base model.");
             if (m.Mtp != "Supported" && !hasExternalDraft && p.Acceleration != "Force MTP (Experimental)" && !(p.Legacy && p.KnownGood?.B("MtpEnabled") == true))
                 throw new ArgumentException("MTP requires a compatible draft-head file for this model. Select one, or use Force MTP only for a deliberately unsupported experiment.");
-            if (!capabilities.HasSpecType("draft-mtp"))
-                throw new ArgumentException("This engine does not support draft-mtp. Retain or roll back to the bundled engine.");
-            specTypes.Add("draft-mtp");
+            // A DFlash 2 drafter (general.architecture "dflash") drafts a whole block per pass from the target's hidden
+            // states; llama.cpp runs it as its own speculative type, not as an MTP head.
+            string draftType = hasExternalDraft && GgufInspector.Inspect(p.DraftModel).Architecture.Equals("dflash", StringComparison.OrdinalIgnoreCase)
+                ? "draft-dflash" : "draft-mtp";
+            if (!capabilities.HasSpecType(draftType))
+                throw new ArgumentException($"This engine does not support {draftType}. Retain or roll back to the bundled engine.");
+            specTypes.Add(draftType);
             if (hasExternalDraft)
                 Add(capabilities.RequiredFlag("--spec-draft-model", "--model-draft"), p.DraftModel);
             if (backend == "CUDA" && capabilities.HasFlag("--spec-draft-ngl"))
@@ -182,6 +197,10 @@ public static class Arguments
             }
             if (capabilities.HasFlag("--spec-draft-p-min"))
                 Add("--spec-draft-p-min", Math.Clamp(o.D("MtpDraftPMin", 0.75), 0, 1));
+            // Rejection-sampled verification keeps the target model's output distribution and accepts more
+            // drafted tokens than an exact match. Engines without the flag fail the capability check below.
+            if (o.S("MtpDraftSampling", "greedy") == "probabilistic")
+                Add("--spec-draft-sampling", "probabilistic");
         }
         if (p.Ngram != "Off")
         {
@@ -215,7 +234,7 @@ public static class Arguments
         var list = args.ToArray();
         for (int i = 0; i < list.Length; i++)
         {
-            if (i > 0 && list[i - 1] is "--api-key" or "-m" or "--mmproj" or "--chat-template-file" or "--spec-draft-model" or "--model-draft")
+            if (i > 0 && list[i - 1] is "--api-key" or "-m" or "--model" or "--mmproj" or "--chat-template-file" or "--spec-draft-model" or "--model-draft")
                 list[i] = "<redacted>";
         }
         return string.Join(" ", list);

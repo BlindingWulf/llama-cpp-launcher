@@ -176,6 +176,147 @@ public static class SelfTests
         return failure == null && reopenedLauncherDetected && samples.Count == 4 && samples.All(x => (bool)(x.GetType().GetProperty("passed")?.GetValue(x) ?? false)) ? 0 : 1;
     }
 
+    // Real-model check, run on the GPU, of every way the launcher ends a server it started in an earlier session.
+    // Pass 1: start, close the window (Detach), reconnect from a fresh launcher, answer one request, end that launcher
+    // abruptly (a crash or Task Manager), reconnect again and Stop. Pass 2: start, close, lose the reconnect record (a
+    // server the launcher can no longer claim, as when a script started it), then the confirmed Stop for such servers.
+    // Each pass must free the port and leave no process of the server's tree (for PolyStrata: the venv stub, the
+    // interpreter, strata.exe and its vision helper).
+    public static async Task<int> ValidateDetach(string root, string outputPath)
+    {
+        Directory.CreateDirectory(Path.GetDirectoryName(Path.GetFullPath(outputPath))!);
+        var store = new ConfigStore(root, false);
+        var profile = store.Value.Models.FirstOrDefault(p => p.Id == store.Value.ActiveId)
+            ?? throw new InvalidOperationException("Validation settings have no active model profile.");
+        var model = GgufInspector.Inspect(profile.Path);
+        var engine = new EngineManager(AppContext.BaseDirectory, store.Root);
+        engine.EnsureCompatibleProfile(profile, model);
+        string backend = await engine.Resolve(store.Value.Backend, Hardware.Detect(), profile);
+        var probe = await engine.Inspect(backend, profile);
+        store.Save();
+        int port = store.Value.Port;
+        var trees = new List<List<(int Id, string Name)>>();
+        bool reattached = false, answered = false, reattachedAfterCrash = false, stopOffered = false;
+        bool portFreeAfterStop = false, portFreeAfterConfirmedStop = false;
+        int? firstId = null;
+        string reply = "", firstLog = "", launch = "";
+        Exception? failure = null;
+        async Task<bool> PortFreed()
+        {
+            for (int i = 0; i < 30; i++)
+            {
+                if (!System.Net.NetworkInformation.IPGlobalProperties.GetIPGlobalProperties().GetActiveTcpListeners().Any(x => x.Port == port))
+                    return true;
+                await Task.Delay(1000);
+            }
+            return false;
+        }
+        // Starts the profile in one launcher session and closes it with the server running, recording the server's tree.
+        async Task StartAndClose()
+        {
+            using var first = new RuntimeManager(new ConfigStore(root, false));
+            await first.Start(profile, model, backend, engine, probe);
+            int launched = first.ProcessId!.Value;
+            firstId ??= launched;
+            launch = first.LaunchSummary;
+            var tree = new List<(int Id, string Name)> { (launched, "launched") };
+            var pending = new Queue<int>(new[] { launched });
+            while (pending.Count > 0)
+            {
+                int id = pending.Dequeue();
+                using var query = new System.Management.ManagementObjectSearcher($"SELECT ProcessId,Name FROM Win32_Process WHERE ParentProcessId={id}");
+                foreach (System.Management.ManagementObject item in query.Get())
+                {
+                    int child = Convert.ToInt32(item["ProcessId"]);
+                    tree.Add((child, item["Name"]?.ToString() ?? ""));
+                    pending.Enqueue(child);
+                }
+            }
+            trees.Add(tree);
+            first.Detach();
+            firstLog = first.LogText;
+        }
+        try
+        {
+            await StartAndClose();
+            var reopenedStore = new ConfigStore(root, false);
+            var reopened = new RuntimeManager(reopenedStore, engine);
+            await reopened.ReconcileExisting(reopenedStore.Value.Models);
+            reattached = reopened.Active && reopened.LiveProfile?.Id == profile.Id;
+            int? serverId = reopened.ProcessId;
+            using (var http = new HttpClient { Timeout = TimeSpan.FromMinutes(5) })
+            {
+                http.DefaultRequestHeaders.Authorization = new AuthenticationHeaderValue("Bearer", store.Value.ApiKey);
+                var body = JsonSerializer.Serialize(new
+                {
+                    model = profile.Alias, temperature = 0, max_tokens = 64,
+                    chat_template_kwargs = new { enable_thinking = false },
+                    messages = new[] { new { role = "user", content = "Reply with exactly the word: ready" } }
+                });
+                using var response = await http.PostAsync($"http://127.0.0.1:{port}/v1/chat/completions", new StringContent(body, Encoding.UTF8, "application/json"));
+                string raw = await response.Content.ReadAsStringAsync();
+                reply = JsonNode.Parse(raw)?["choices"]?[0]?["message"]?["content"]?.ToString() ?? raw[..Math.Min(raw.Length, 300)];
+                answered = response.IsSuccessStatusCode && reply.Contains("ready", StringComparison.OrdinalIgnoreCase);
+            }
+            reopened.Dispose(); // The reopened launcher ends abruptly: no Detach runs.
+            var afterCrashStore = new ConfigStore(root, false);
+            using (var afterCrash = new RuntimeManager(afterCrashStore, engine))
+            {
+                await afterCrash.ReconcileExisting(afterCrashStore.Value.Models);
+                reattachedAfterCrash = afterCrash.Active && serverId != null && afterCrash.ProcessId == serverId;
+                if (reattachedAfterCrash)
+                    await afterCrash.Stop();
+            }
+            portFreeAfterStop = await PortFreed();
+            if (portFreeAfterStop)
+            {
+                await Task.Delay(3000);
+                await StartAndClose();
+                var strangerStore = new ConfigStore(root, false);
+                strangerStore.Value.DetachedServer = null; // Nothing to reconnect by: a script started it, or settings were replaced.
+                strangerStore.Save();
+                using var stranger = new RuntimeManager(strangerStore); // and no engine, so no legacy process match either
+                await stranger.ReconcileExisting(strangerStore.Value.Models);
+                stopOffered = !stranger.Active && stranger.CanStopExisting;
+                if (stopOffered)
+                    await stranger.StopExisting();
+                portFreeAfterConfirmedStop = await PortFreed();
+            }
+        }
+        catch (Exception ex) { failure = ex; }
+        await Task.Delay(2000);
+        static bool Alive(int id)
+        {
+            try { using var p = System.Diagnostics.Process.GetProcessById(id); return !p.HasExited; }
+            catch (ArgumentException) { return false; }
+        }
+        var survivors = trees.SelectMany(t => t).Where(t => Alive(t.Id)).ToList();
+        foreach (var s in survivors) // A failed check must not leave a model loaded for the next case.
+            try { using var p = System.Diagnostics.Process.GetProcessById(s.Id); p.Kill(true); }
+            catch (Exception ex) when (ex is ArgumentException or InvalidOperationException or System.ComponentModel.Win32Exception) { }
+        File.WriteAllText(outputPath, JsonSerializer.Serialize(new
+        {
+            captured_at = DateTimeOffset.Now,
+            runtime = profile.RuntimeId,
+            context = profile.Options.I("ContextSize"),
+            launch,
+            launched_process = firstId,
+            process_tree = trees.FirstOrDefault()?.Select(t => new { t.Id, t.Name }),
+            reattached,
+            answered,
+            reply,
+            reattached_after_crash = reattachedAfterCrash,
+            port_free_after_stop = portFreeAfterStop,
+            stop_offered_without_record = stopOffered,
+            port_free_after_confirmed_stop = portFreeAfterConfirmedStop,
+            survivors = survivors.Select(t => new { t.Id, t.Name }),
+            first_log = firstLog,
+            error = failure?.ToString()
+        }, new JsonSerializerOptions { WriteIndented = true }));
+        return failure == null && reattached && answered && reattachedAfterCrash && portFreeAfterStop
+            && stopOffered && portFreeAfterConfirmedStop && survivors.Count == 0 ? 0 : 1;
+    }
+
     public static async Task<int> OwnershipHost(string path, string root)
     {
         var s = new ConfigStore(root, false);
@@ -229,6 +370,13 @@ public static class SelfTests
         {
             var store = new ConfigStore(root, false);
             Check("Fresh LAN disabled", !store.Value.Lan);
+            Check("Fresh model Tailscale sharing disabled", !store.Value.ModelTailscale);
+            using (var routes = JsonDocument.Parse("""{"TCP":{"8080":{"TCPForward":"127.0.0.1:8080"},"443":{"HTTPS":true},"9000":{"TCPForward":"127.0.0.1:3000"}}}"""))
+            {
+                Check("Model sharing recognizes its loopback target", ModelTailnet.OwnRoute(routes.RootElement, 8080));
+                Check("Model sharing preserves unrelated routes", !ModelTailnet.OwnRoute(routes.RootElement, 443) && !ModelTailnet.OwnRoute(routes.RootElement, 9000) && !ModelTailnet.OwnRoute(routes.RootElement, 8081));
+            }
+
             Check("Dark theme by default", store.Value.Theme == "Dark");
             Check("Balanced is the new-profile memory default", store.Value.DefaultMemorySafety == "Balanced");
             var independent = new ConfigStore(Path.Combine(root, "independent-device"));
@@ -246,6 +394,146 @@ public static class SelfTests
             Check("Unsupported optional Qwen import does not block a fresh install", foreignStore.Value.Models.Count == 0 && foreignStore.Notice.Contains("left unchanged", StringComparison.Ordinal) && File.ReadAllText(foreignLegacy) == foreignContents);
             store.Save();
             Check("Settings persist", new ConfigStore(root, false).Value.ApiKey == store.Value.ApiKey);
+            var pruneStore = new ConfigStore(Path.Combine(root, "prune"), false);
+            string presentGguf = Path.Combine(root, "present.gguf");
+            File.WriteAllText(presentGguf, "x");
+            char? absentDrive = "QRSTUVWXYZ".Select(c => (char?)c).FirstOrDefault(c => !Directory.Exists($"{c}:\\"));
+            var kept = new Profile { Name = "Present", Path = presentGguf };
+            var deleted = new Profile { Name = "Deleted", Path = Path.Combine(root, "deleted.gguf") };
+            var unplugged = new Profile { Name = "Unplugged", Path = absentDrive is char d ? $"{d}:\\models\\x.gguf" : presentGguf };
+            var live = new Profile { Name = "Live", Path = Path.Combine(root, "live-deleted.gguf") };
+            pruneStore.Value.Models.AddRange(new[] { kept, deleted, unplugged, live });
+            pruneStore.Value.ActiveId = deleted.Id;
+            var pruned = pruneStore.PruneMissingModels(live.Id);
+            var reloaded = new ConfigStore(pruneStore.Root, false).Value;
+            string polyRoot = Path.Combine(root, "polystrata");
+            Directory.CreateDirectory(polyRoot);
+            string shard = @"C:\AI\Models\Qwen 3.8 Flash\Qwen3.8-Flash-Next-UD-IQ4_XS-00001-of-00003.gguf";
+            string polyConfig = Path.Combine(polyRoot, "strata-unsloth-iq4xs.json");
+            File.WriteAllText(polyConfig, new JsonObject { ["exe"] = "engine/strata.exe", ["args"] = new JsonArray("--gguf", shard.Replace("00001-of", "00002-of")), ["aliases"] = new JsonArray("flash") }.ToJsonString());
+            File.WriteAllText(Path.Combine(polyRoot, "strata-unsloth-iq4xs.shared-settings.json"), "{\"temperature\":1}");
+            File.WriteAllText(Path.Combine(polyRoot, "strata-other.json"), new JsonObject { ["exe"] = "engine/strata.exe", ["args"] = new JsonArray("--gguf", @"D:\elsewhere\gemma.gguf") }.ToJsonString());
+            Check("PolyStrata offers only the MoE architectures it implements",
+                PolyStrata.Supports(new ModelInfo { Architecture = "qwen4exp" }) && PolyStrata.Supports(new ModelInfo { Architecture = "QWEN35MOE" })
+                && !PolyStrata.Supports(new ModelInfo { Architecture = "qwen35" }) && !PolyStrata.Supports(new ModelInfo { Architecture = "llama" }));
+            Check("PolyStrata run configs are found and matched to any shard of the GGUF; settings files are not configs",
+                PolyStrata.Configs(polyRoot).Count() == 2 && PolyStrata.MatchConfig(polyRoot, shard) == polyConfig
+                && PolyStrata.MatchConfig(polyRoot, @"E:\x\unrelated.gguf") == null);
+            PolyStrata.EnsureAlias(polyConfig, "local-abc");
+            PolyStrata.EnsureAlias(polyConfig, "local-abc");
+            var aliases = JsonNode.Parse(File.ReadAllText(polyConfig))!["aliases"]!.AsArray().Select(x => x!.GetValue<string>()).ToArray();
+            Check("The launcher alias is added to the run config once, keeping existing aliases and a backup",
+                aliases.SequenceEqual(new[] { "flash", "local-abc" }) && File.Exists(polyConfig + ".bak"));
+            Check("Launcher KV cache choices map to PolyStrata's nearest type at or above that precision",
+                PolyStrata.KvFor("Q8_0", "Q8_0") == ("int8", "") && PolyStrata.KvFor("Q8_0", "Q4_0") == ("k8v4", "")
+                && PolyStrata.KvFor("Q4_0", "Q4_0") == ("q4_0", "") && PolyStrata.KvFor("F16", "F16").Kv == "int8"
+                && PolyStrata.KvFor("F16", "F16").Note.Length > 0 && PolyStrata.KvFor("Q4_0", "Q8_0").Kv == "int8"
+                && PolyStrata.KvFor("Q8_0", "IQ4_NL").Kv == "k8v4");
+            string ctxConfig = Path.Combine(polyRoot, "strata-ctx.json");
+            File.WriteAllText(ctxConfig, new JsonObject { ["exe"] = "e", ["args"] = new JsonArray("--pack", "p", "--max-context", "131072", "--kv", "int8", "--spec", "4") }.ToJsonString());
+            PolyStrata.ApplyLaunchSettings(ctxConfig, 65536, "Q8_0", "Q4_0");
+            var ctxArgs = JsonNode.Parse(File.ReadAllText(ctxConfig))!["args"]!.AsArray().Select(x => x!.ToString()).ToList();
+            PolyStrata.ApplyLaunchSettings(ctxConfig, 8192, "Q8_0", "Q8_0");
+            var smallArgs = JsonNode.Parse(File.ReadAllText(ctxConfig))!["args"]!.AsArray().Select(x => x!.ToString()).ToList();
+            Check("The launcher's context and KV cache controls are written into the PolyStrata run config",
+                ctxArgs[ctxArgs.IndexOf("--max-context") + 1] == "65536" && ctxArgs[ctxArgs.IndexOf("--kv") + 1] == "k8v4"
+                && ctxArgs.Contains("--spec") && smallArgs[smallArgs.IndexOf("--max-context") + 1] == "8192" && !smallArgs.Contains("--kv"));
+            PolyStrata.ApplyLaunchSettings(ctxConfig, 8192, "Q8_0", "Q8_0", 8);
+            Check("PolyStrata parallel slots are persisted without changing the engine arguments", PolyStrata.ReadParallel(ctxConfig) == 8 && JsonNode.Parse(File.ReadAllText(ctxConfig))!["args"]!.AsArray().Select(x => x!.ToString()).SequenceEqual(smallArgs));
+            PolyStrata.ApplyLaunchSettings(ctxConfig, 8192, "Q8_0", "Q8_0", 4);
+            Check("PolyStrata parallel slots can be reduced", PolyStrata.ReadParallel(ctxConfig) == 4);
+            Check("Loopback and wildcard listeners identify the local model server, but tailnet listeners do not",
+                RuntimeManager.LocalServerAddress(System.Net.IPAddress.Loopback) && RuntimeManager.LocalServerAddress(System.Net.IPAddress.Any)
+                && RuntimeManager.LocalServerAddress(System.Net.IPAddress.IPv6Any) && !RuntimeManager.LocalServerAddress(System.Net.IPAddress.Parse("192.0.2.1")));
+            var polySettings = new Settings { PolyStrataRoot = polyRoot, Port = 8123, ApiKey = "k" };
+            var polyArgs = PolyStrata.Arguments(polySettings, new Profile { PolyStrataConfig = polyConfig });
+            Check("PolyStrata starts its server on the launcher port, bound to this PC, with the launcher key",
+                polyArgs[0].EndsWith(Path.Combine("serve", "server.py")) && polyArgs.Contains("--config") && polyArgs[polyArgs.IndexOf("--port") + 1] == "8123"
+                && polyArgs[polyArgs.IndexOf("--host") + 1] == "127.0.0.1" && polyArgs[polyArgs.IndexOf("--api-key") + 1] == "k");
+            var polyStore = new ConfigStore(Path.Combine(root, "poly-settings"), false);
+            polyStore.Value.PolyStrataEnabled = true;
+            polyStore.Value.Models.Add(new Profile { Name = "Flash", RuntimeId = PolyStrata.Runtime, PolyStrataConfig = polyConfig });
+            polyStore.Save();
+            var polyReloaded = new ConfigStore(polyStore.Root, false).Value;
+            Check("The PolyStrata runtime and switch survive a settings reload",
+                polyReloaded.PolyStrataEnabled && polyReloaded.Models[0].RuntimeId == PolyStrata.Runtime && polyReloaded.Models[0].PolyStrataConfig == polyConfig);
+            polyStore.Value.Models[0].RuntimeId = PolyStrata.LegacyRuntime;
+            polyStore.Save();
+            var polyMigrated = new ConfigStore(polyStore.Root, false).Value;
+            Check("Existing experimental PolyStrata profiles migrate without losing their config",
+                polyMigrated.PolyStrataEnabled && polyMigrated.Models[0].RuntimeId == PolyStrata.Runtime && polyMigrated.Models[0].PolyStrataConfig == polyConfig);
+            string basaltRoot = Path.Combine(root, "basalt");
+            Directory.CreateDirectory(Path.Combine(basaltRoot, ".venv", "Scripts"));
+            Directory.CreateDirectory(Path.Combine(basaltRoot, "bin"));
+            Directory.CreateDirectory(Path.Combine(basaltRoot, "serve"));
+            File.WriteAllText(Basalt.Python(basaltRoot), "fixture");
+            File.WriteAllText(Basalt.Engine(basaltRoot), "fixture");
+            File.WriteAllText(Path.Combine(basaltRoot, "serve", "server.py"), "fixture");
+            string basaltPack = Path.Combine(root, "model.basalt");
+            using (var fs = File.Create(basaltPack))
+            using (var writer = new BinaryWriter(fs))
+            {
+                writer.Write(System.Text.Encoding.ASCII.GetBytes("BASALTMF")); writer.Write((uint)2); writer.Write((uint)5); writer.Write((ulong)(64 + 5 * 128));
+                writer.Write(new byte[40]);
+                foreach (string section in new[] { "vision/mmproj", "mtp/dense", "mtp/dense.index", "mtp/experts", "mtp/draft_vocab" })
+                {
+                    byte[] name = new byte[64]; System.Text.Encoding.ASCII.GetBytes(section).CopyTo(name, 0);
+                    writer.Write(name); writer.Write((ulong)64); writer.Write((ulong)1); writer.Write(new byte[48]);
+                }
+            }
+            var basaltProfile = new Profile { RuntimeId = Basalt.Runtime, BasaltPack = basaltPack, Alias = "flash" };
+            basaltProfile.Options["ContextSize"] = 65536;
+            var basaltSettings = new Settings { BasaltRoot = basaltRoot, Port = 8123, ApiKey = "fixture-key" };
+            var basaltArgs = Basalt.Arguments(basaltSettings, basaltProfile);
+            Check("Basalt validates model architecture and pack and launches vision with the saved API and context",
+                Basalt.Problem(basaltRoot, basaltPack, new ModelInfo { Architecture = "qwen4exp" }) == null
+                && Basalt.Problem(basaltRoot, basaltPack, new ModelInfo { Architecture = "llama" }) != null
+                && basaltArgs[basaltArgs.IndexOf("--vision") + 1] == "dynamic"
+                && basaltArgs[basaltArgs.IndexOf("--max-context") + 1] == "65536"
+                && basaltArgs[basaltArgs.IndexOf("--spec") + 1] == "8"
+                && basaltArgs[basaltArgs.IndexOf("--port") + 1] == "8123"
+                && basaltArgs[basaltArgs.IndexOf("--api-key") + 1] == "fixture-key");
+            string badBasaltPack = Path.Combine(root, "incomplete.basalt");
+            File.Copy(basaltPack, badBasaltPack);
+            using (var fs = new FileStream(badBasaltPack, FileMode.Open, FileAccess.Write))
+            { fs.Position = 64; fs.Write(System.Text.Encoding.ASCII.GetBytes("missing")); }
+            Check("Basalt rejects a pack missing its vision projector", Basalt.Problem(basaltRoot, badBasaltPack, new ModelInfo { Architecture = "qwen4exp" })?.Contains("projector") == true);
+            polyStore.Value.Models.Add(basaltProfile);
+            polyStore.Value.BasaltRoot = basaltRoot;
+            polyStore.Save();
+            var basaltReloaded = new ConfigStore(polyStore.Root, false).Value;
+            Check("Basalt selection, folder and pack survive settings reload", basaltReloaded.BasaltRoot == basaltRoot
+                && basaltReloaded.Models[1].RuntimeId == Basalt.Runtime && basaltReloaded.Models[1].BasaltPack == basaltPack);
+            using var loadingBasalt = JsonDocument.Parse("{\"status\":{\"value\":\"loading\"}}");
+            using var loadedBasalt = JsonDocument.Parse("{\"status\":{\"value\":\"loaded\"}}");
+            using var missingBasaltStatus = JsonDocument.Parse("{}");
+            Check("Basalt is ready only after its model reports loaded", !Basalt.ModelLoaded(loadingBasalt.RootElement)
+                && Basalt.ModelLoaded(loadedBasalt.RootElement) && !Basalt.ModelLoaded(missingBasaltStatus.RootElement));
+            Check("A detached server is recorded as the process that owns the port: a venv stub's direct child, never a stranger",
+                RuntimeManager.ServerProcessId(100, 100, 1) == 100 && RuntimeManager.ServerProcessId(100, 200, 100) == 200
+                && RuntimeManager.ServerProcessId(100, 200, 999) == 100 && RuntimeManager.ServerProcessId(100, null, null) == 100);
+            Check("Deleted model files are pruned and archived; unplugged drives and the live model are kept",
+                pruned.Count == 1 && pruned[0].Id == deleted.Id && reloaded.Models.Count == 3
+                && reloaded.Models.All(m => m.Id != deleted.Id) && reloaded.ActiveId == kept.Id
+                && File.ReadAllText(pruneStore.RemovedModelsPath).Contains(deleted.Id));
+            var foreignListener = new System.Net.Sockets.TcpListener(System.Net.IPAddress.Loopback, 0);
+            foreignListener.Start();
+            var foreignStore404 = new ConfigStore(Path.Combine(root, "foreign-port"), false);
+            foreignStore404.Value.Port = ((System.Net.IPEndPoint)foreignListener.LocalEndpoint).Port;
+            var foreignServer = Task.Run(async () =>
+            {
+                // A static file server answers every unknown path, including /health, with 404.
+                while (true)
+                {
+                    using var client = await foreignListener.AcceptTcpClientAsync();
+                    var stream = client.GetStream();
+                    await stream.ReadAsync(new byte[4096]);
+                    await stream.WriteAsync(Encoding.ASCII.GetBytes("HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"));
+                }
+            });
+            using (var foreignObserver = new RuntimeManager(foreignStore404))
+                Check("A non-llama server answering 404 on the port is reported as another program", await foreignObserver.ReconcileExisting(new Profile { Alias = "any", Path = "any.gguf" }) && foreignObserver.ExistingServer && foreignObserver.State == "Different server on port" && foreignObserver.Error.Contains("Another program", StringComparison.Ordinal) && !foreignObserver.CanStopExisting);
+            foreignListener.Stop();
             var fixture = Path.Combine(root, "fixture.gguf");
             WriteFixture(fixture, false);
             var model = GgufInspector.Inspect(fixture);
@@ -268,6 +556,8 @@ public static class SelfTests
             Check("Per-layer embeddings alone do not imply learned n-grams", !other.HasPle && other.PleParameters == 0);
             var featureProbe = new EngineCapabilities("--reasoning-effort VALUE\n--spec-type [none|ngram-map-k4v]\n--draft-max N  the argument has been removed. use --spec-draft-n-max\n--spec-draft-n-max N\n--model-draft FILE\n");
             Check("Runtime flags require exact names", !featureProbe.HasFlag("--reasoning") && featureProbe.HasFlag("--reasoning-effort"));
+            var preserveProbe = new EngineCapabilities("--reasoning-preserve, --no-reasoning-preserve\n    preserve reasoning trace\n");
+            Check("Paired reasoning-preserve flags are both recognized", preserveProbe.HasFlag("--reasoning-preserve") && preserveProbe.HasFlag("--no-reasoning-preserve"));
             Check("N-gram support requires exact advertised mode", !featureProbe.HasSpecType("ngram-map-k") && featureProbe.HasSpecType("ngram-map-k4v"));
             Check("Removed flags cannot pass capability validation", !featureProbe.HasFlag("--draft-max") && featureProbe.RequiredFlag("--draft-max", "--spec-draft-n-max") == "--spec-draft-n-max");
             Check("Advertised draft-model alias is supported", featureProbe.RequiredFlag("--spec-draft-model", "--model-draft") == "--model-draft");
@@ -343,6 +633,14 @@ public static class SelfTests
             p.Acceleration = "Off";
             p.Ngram = "Off";
             var plain = Arguments.Build(p, store.Value, model, "CPU", probe.Help);
+            p.Options["ParallelSlots"] = 24;
+            var parallelArgs = Arguments.Build(p, store.Value, model, "CPU", probe.Help);
+            Check("llama.cpp accepts a parallel request count above 20", parallelArgs[parallelArgs.IndexOf("--parallel") + 1] == "24");
+            p.Options["ParallelSlots"] = 1;
+            p.Options["ContextCacheInRam"] = true;
+            var ramArgs = Arguments.Build(p, store.Value, model, "CPU", probe.Help);
+            Check("llama.cpp context cache can be placed in RAM", ramArgs.Contains("--no-kv-offload") && !plain.Contains("--no-kv-offload"));
+            p.Options["ContextCacheInRam"] = false;
             Check("Generic model has no Qwen reasoning or projector", !plain.Contains("--reasoning") && !plain.Contains("--mmproj") && !plain.Contains("--chat-template-file"));
             p.Options["MtpDraftMax"] = 7;
             plain = Arguments.Build(p, store.Value, model, "CPU", probe.Help);
@@ -369,6 +667,36 @@ public static class SelfTests
             var combined = Arguments.Build(combinedProfile, store.Value, mtpModel, "CPU", probe.Help);
             int specIndex = combined.IndexOf("--spec-type");
             Check("MTP and N-gram compose into one speculative pipeline", specIndex >= 0 && combined[specIndex + 1] == "draft-mtp,ngram-map-k" && combined.Count(x => x == "--spec-type") == 1);
+            Check("Draft verification stays greedy unless chosen", !combined.Contains("--spec-draft-sampling"));
+            combinedProfile.Options["MtpDraftSampling"] = "probabilistic";
+            var probabilistic = Arguments.Build(combinedProfile, store.Value, mtpModel, "CPU", probe.Help + "\n--spec-draft-sampling {greedy,probabilistic}\n");
+            int samplingIndex = probabilistic.IndexOf("--spec-draft-sampling");
+            Check("Probabilistic draft verification is emitted when the engine offers it", samplingIndex >= 0 && probabilistic[samplingIndex + 1] == "probabilistic");
+            rejected = false;
+            try { Arguments.Build(combinedProfile, store.Value, mtpModel, "CPU", probe.Help.Replace("--spec-draft-sampling", "")); }
+            catch (ArgumentException) { rejected = true; }
+            Check("Probabilistic draft verification is refused by an engine without it", rejected);
+            combinedProfile.Options.Remove("MtpDraftSampling");
+            var dflashFile = Path.Combine(root, "dflash-drafter.gguf");
+            WriteFixture(dflashFile, false, "dflash");
+            var dflashProfile = new Profile { Path = fixture, Alias = "dflash-test", Acceleration = "On", Ngram = "ngram-mod", DraftModel = dflashFile };
+            dflashProfile.Options["ContextSize"] = 8192;
+            dflashProfile.Options["GpuLayers"] = "0";
+            // First, so its value list is the one the capability check reads (the bundled CPU fixture engine predates DFlash).
+            var dflashHelp = "--spec-type none,draft-mtp,draft-dflash,ngram-mod\n--spec-draft-model FNAME\n" + probe.Help;
+            var dflash = Arguments.Build(dflashProfile, store.Value, model, "CPU", dflashHelp);
+            int dflashIndex = dflash.IndexOf("--spec-type");
+            Check("A DFlash 2 drafter runs as draft-dflash, not as an MTP head", dflashIndex >= 0 && dflash[dflashIndex + 1] == "draft-dflash,ngram-mod" && dflash.Contains(dflashFile));
+            var mtpHeadProfile = new Profile { Path = fixture, Alias = "mtp-head-test", Acceleration = "On", Ngram = "Off", DraftModel = mtpFile };
+            mtpHeadProfile.Options["ContextSize"] = 8192;
+            mtpHeadProfile.Options["GpuLayers"] = "0";
+            var mtpHead = Arguments.Build(mtpHeadProfile, store.Value, model, "CPU", dflashHelp);
+            Check("A separate MTP head still runs as draft-mtp", mtpHead[mtpHead.IndexOf("--spec-type") + 1] == "draft-mtp");
+            // This process stands in for an open Qwen Code Desktop: it started before now and long after a year ago.
+            Check("A Qwen Code Desktop window opened before a sync is detected, and none is invented",
+                Integration.DesktopOpenedBefore(Environment.ProcessPath!, DateTime.Now.AddSeconds(1))
+                && !Integration.DesktopOpenedBefore(Environment.ProcessPath!, DateTime.Now.AddYears(-1))
+                && !Integration.DesktopOpenedBefore("", DateTime.Now));
             if (Directory.Exists(engine.ExperimentalRoot))
             {
                 var tq = new Profile
@@ -428,6 +756,17 @@ public static class SelfTests
                 Check("Flash-Next optimized placement leaves the prompt-bypassed dynamic cache off", moeCacheIndex >= 0 && flashMtpArgs[moeCacheIndex + 1] == "off");
                 var migratedFlash = new Profile { RuntimeId = EngineManager.BundledRuntime };
                 Check("Existing Flash-Next profiles auto-route away from the incompatible bundled runtime", engine.EnsureCompatibleProfile(migratedFlash, flashInfo) && migratedFlash.RuntimeId == EngineManager.FlashNextRuntime);
+                var polyFlash = new Profile { RuntimeId = PolyStrata.Runtime, PolyStrataConfig = "saved-poly-config", DraftModel = "saved-draft" };
+                Check("Flash-Next compatibility repair preserves the selected PolyStrata runtime and settings",
+                    !engine.EnsureCompatibleProfile(polyFlash, flashInfo) && polyFlash.RuntimeId == PolyStrata.Runtime
+                    && polyFlash.PolyStrataConfig == "saved-poly-config" && polyFlash.DraftModel == "saved-draft");
+                var futureQwen4 = new ModelInfo { Architecture = "qwen4exp", Layers = 64, Reasoning = true, Mtp = "Supported", Bytes = 17_500_000_000L, HasPle = true };
+                var futureQwen4Profile = new Profile { RuntimeId = EngineManager.BundledRuntime };
+                bool bundledKnowsQwen4exp = engine.BundledSupportsArchitecture("qwen4exp");
+                Check("A new qwen4exp model follows an upstream engine that implements it, and is pinned only when it does not",
+                    engine.EnsureCompatibleProfile(futureQwen4Profile, futureQwen4) != bundledKnowsQwen4exp
+                    && futureQwen4Profile.RuntimeId == (bundledKnowsQwen4exp ? EngineManager.BundledRuntime : EngineManager.FlashNextRuntime));
+                Check("Architecture detection matches exact names only", !engine.BundledSupportsArchitecture("qwen4") && !engine.BundledSupportsArchitecture("wen4exp"));
                 var optimizedFlash = new Profile();
                 var roomyFlash = new ModelInfo { Architecture = "qwen4exp", NativeContext = 262144, Layers = 48, KvHeads = 2, KeyLength = 256, ValueLength = 256, FullAttentionInterval = 4, Bytes = 111_334_654_784L, HasPle = true };
                 var roomyHardware = new Hardware { RamGiB = 96, AvailableRamGiB = 78, Gpus = new() { new("RTX 5090", "NVIDIA", 31.8, 30, false) } };
@@ -532,8 +871,8 @@ public static class SelfTests
             }
             if (args.Contains("--legacy"))
             {
-                store.Import(@"C:\Models\Qwen3.8-Local.json");
-                var legacy = JsonNode.Parse(File.ReadAllText(@"C:\Models\Qwen3.8-Local.json"))!.AsObject();
+                store.Import(@"C:\AI\Models\Qwen3.8-Local.json");
+                var legacy = JsonNode.Parse(File.ReadAllText(@"C:\AI\Models\Qwen3.8-Local.json"))!.AsObject();
                 var selected = store.Value.Models.Single(x => x.Id == store.Value.ActiveId);
                 Check("All existing profiles imported", store.Value.Models.Count == legacy["Models"]!.AsArray().Count);
                 Check("Current Qwen settings retained", selected.Options.I("ContextSize") == legacy.I("ContextSize") && selected.Options.S("CacheK") == legacy.S("CacheK") && selected.Alias == legacy.S("ModelAlias") && store.Value.ApiKey == legacy.S("ApiKey") && store.Value.Lan == legacy.B("LanAccess"));
@@ -771,13 +1110,20 @@ public static class SelfTests
                     detachedHttp.DefaultRequestHeaders.Authorization = new AuthenticationHeaderValue("Bearer", recoveredStore.Value.ApiKey);
                     using var detachedReply = await detachedHttp.GetAsync("http://127.0.0.1:18090/v1/models");
                     Check("Detached server remains responsive after the launcher exits", detachedReply.IsSuccessStatusCode);
-                    reopened.Detach();
+                    Check("A reconnected server keeps a current reconnect record", new ConfigStore(detachRoot, false).Value.DetachedServer?.ProcessId == detached.Id);
+                    reopened.Dispose(); // The reopened launcher ends abruptly (crash, Task Manager): no Detach runs.
+                    using var afterCrash = new RuntimeManager(new ConfigStore(detachRoot, false));
+                    Check("A launcher ended abruptly after reconnecting leaves the next one able to reconnect",
+                        !detached.HasExited && await afterCrash.ReconcileExisting(recoveredStore.Value.Models)
+                        && afterCrash.Active && afterCrash.ProcessId == detached.Id);
+                    afterCrash.Detach();
                     using var nextOpen = new RuntimeManager(new ConfigStore(detachRoot, false));
                     Check("Second reopen restores Stop and Restart control of the same PID",
                         await nextOpen.ReconcileExisting(recoveredStore.Value.Models)
                         && nextOpen.Active && nextOpen.ProcessId == detached.Id);
                     await nextOpen.Stop();
                     Check("Reattached Stop unloads the server", detached.WaitForExit(10000));
+                    Check("Stop clears the reconnect record", new ConfigStore(detachRoot, false).Value.DetachedServer == null);
                 }
                 finally
                 {
@@ -788,6 +1134,40 @@ public static class SelfTests
                         await detached.WaitForExitAsync();
                     }
                     detached?.Dispose();
+                }
+            }
+            if (args.Contains("--generic"))
+            {
+                var externalRoot = Path.Combine(root, "external");
+                Directory.CreateDirectory(externalRoot);
+                var externalStart = new System.Diagnostics.ProcessStartInfo(Environment.ProcessPath!) { UseShellExecute = false, CreateNoWindow = true };
+                externalStart.ArgumentList.Add("--detach-host");
+                externalStart.ArgumentList.Add(Path.Combine(output, "smollm2-test.gguf"));
+                externalStart.ArgumentList.Add(externalRoot);
+                using (var externalHost = System.Diagnostics.Process.Start(externalStart)!)
+                    await externalHost.WaitForExitAsync();
+                using var externalServer = System.Diagnostics.Process.GetProcessById(int.Parse(File.ReadAllText(Path.Combine(externalRoot, "detached-server.pid"))));
+                try
+                {
+                    var externalStore = new ConfigStore(externalRoot, false);
+                    externalStore.Value.DetachedServer = null; // Started by a script or another tool: nothing to reconnect by.
+                    externalStore.Save();
+                    using var external = new RuntimeManager(externalStore);
+                    Check("A registered model's server that the launcher did not start is offered to Stop, not adopted",
+                        await external.ReconcileExisting(externalStore.Value.Models) && !external.Active && external.ExistingServer
+                        && external.State == "Existing server running" && external.CanStopExisting);
+                    await external.StopExisting();
+                    Check("Confirmed Stop ends a server the launcher did not start and frees its port",
+                        externalServer.WaitForExit(10000) && external.State == "Stopped" && !external.ExistingServer && !external.CanStopExisting
+                        && !System.Net.NetworkInformation.IPGlobalProperties.GetIPGlobalProperties().GetActiveTcpListeners().Any(x => x.Port == 18090));
+                }
+                finally
+                {
+                    if (!externalServer.HasExited)
+                    {
+                        externalServer.Kill(true);
+                        await externalServer.WaitForExitAsync();
+                    }
                 }
             }
             int contextModelIndex = Array.IndexOf(args, "--context-model");
@@ -891,7 +1271,7 @@ public static class SelfTests
                     store.Save();
                 }
                 if (args.Contains("--legacy"))
-                    store.Import(@"C:\Models\Qwen3.8-Local.json");
+                    store.Import(@"C:\AI\Models\Qwen3.8-Local.json");
                 // Rendering must stay on a fresh STA UI thread after asynchronous service tests.
                 Exception? renderingError = null;
                 var t = new Thread(() => { try { foreach (float scale in new[] { 1f, 1.25f, 1.5f, 1.75f, 2f }) { using var form = new MainForm(store, engine, true); form.RenderForTest(output, scale); form.Dispose(); } } catch (Exception ex) { renderingError = ex; } });
@@ -924,7 +1304,7 @@ public static class SelfTests
         w.Write(2u); w.Write(8ul); w.Write(16ul); w.Write(1u); w.Write(0ul);
     }
 
-    static void WriteFixture(string path, bool mtp)
+    static void WriteFixture(string path, bool mtp, string architecture = "llama")
     {
         using var w = new BinaryWriter(File.Create(path));
         void Str(string s)
@@ -949,18 +1329,18 @@ public static class SelfTests
         w.Write(3u);
         w.Write(1ul);
         w.Write(mtp ? 11ul : 10ul);
-        Text("general.architecture", "llama");
+        Text("general.architecture", architecture);
         Text("general.name", "Fixture");
         Number("general.file_type", 1);
-        Number("llama.context_length", 8192);
-        Number("llama.block_count", 32);
-        Number("llama.attention.head_count_kv", 8);
-        Number("llama.attention.head_count", 32);
-        Number("llama.embedding_length", 4096);
+        Number(architecture + ".context_length", 8192);
+        Number(architecture + ".block_count", 32);
+        Number(architecture + ".attention.head_count_kv", 8);
+        Number(architecture + ".attention.head_count", 32);
+        Number(architecture + ".embedding_length", 4096);
         Text("tokenizer.ggml.model", "llama");
         Text("tokenizer.chat_template", "{{ messages }}");
         if (mtp)
-            Number("llama.nextn_predict_layers", 1);
+            Number(architecture + ".nextn_predict_layers", 1);
         Str(mtp ? "blk.32.nextn.eh_proj.weight" : "token_embd.weight");
         w.Write(2u);
         w.Write(4096ul);

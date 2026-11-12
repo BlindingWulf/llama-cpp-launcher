@@ -22,6 +22,8 @@ internal static class Program
             return SelfTests.DetachHost(args[1], args[2]).GetAwaiter().GetResult();
         if (args.Length == 3 && args[0] == "--validate-profile")
             return SelfTests.ValidateProfile(args[1], args[2]).GetAwaiter().GetResult();
+        if (args.Length == 3 && args[0] == "--validate-detach")
+            return SelfTests.ValidateDetach(args[1], args[2]).GetAwaiter().GetResult();
         if (args.Length == 3 && args[0] == "--repair-flashnext")
             return SelfTests.RepairFlashNext(args[1], args[2]).GetAwaiter().GetResult();
         if (args.Length > 0 && args[0] == "--self-test")
