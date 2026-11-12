@@ -76,7 +76,7 @@ if(Test-Path -LiteralPath $archive){Remove-Item -LiteralPath $archive}
 $zip=[IO.Compression.ZipFile]::Open($archive,[IO.Compression.ZipArchiveMode]::Create)
 try{
     $files=@(Get-Item README.md,LICENSE,.gitignore,.editorconfig,build.ps1,dependencies.lock.json,docs\INSTALL.md)
-    $sourceDirectories=@('src','installer','licenses','tests','assets','scripts','patches')|Where-Object {Test-Path -LiteralPath $_}
+    $sourceDirectories=@('src','installer','licenses','tests','assets','scripts','patches','ollama')|Where-Object {Test-Path -LiteralPath $_}
     $files+=@(Get-ChildItem $sourceDirectories -File -Recurse | Where-Object {$_.FullName -notmatch '\\(bin|obj)\\' -and $_.Extension -notin '.gguf','.pdb'})
     foreach($file in $files){$relative=[IO.Path]::GetRelativePath($PSScriptRoot,$file.FullName).Replace('\','/');[IO.Compression.ZipFileExtensions]::CreateEntryFromFile($zip,$file.FullName,$relative,[IO.Compression.CompressionLevel]::Optimal)|Out-Null}
 }finally{$zip.Dispose()}

@@ -112,6 +112,22 @@ public static class Integration
         }
         catch { return false; }
     }
+    // Qwen Code Desktop reads its model list once, when it opens (its `serve` agent keeps it), so a window that was
+    // already open before a sync keeps showing the previous model until it is reopened.
+    public static bool DesktopOpenedBefore(string desktopPath, DateTime moment)
+    {
+        if (string.IsNullOrWhiteSpace(desktopPath))
+            return false;
+        foreach (var process in Process.GetProcessesByName(Path.GetFileNameWithoutExtension(desktopPath)))
+            using (process)
+                try
+                {
+                    if (process.StartTime < moment)
+                        return true;
+                }
+                catch (Exception) { } // exited meanwhile, or not ours to inspect
+        return false;
+    }
     public static async Task SyncQwen(ConfigStore store, Profile p, string engine, string? liveModelId = null, int? liveContext = null)
     {
         var s = store.Value;

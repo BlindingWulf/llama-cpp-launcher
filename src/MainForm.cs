@@ -10,9 +10,21 @@ public sealed class MainForm : Form
     protected override bool ShowWithoutActivation => testMode;
     Hardware hardware = new(); ModelInfo? info; Probe? probe; string backend = "Detecting…"; bool loading = true, busy, closing, unsaved, restartRequired;
     readonly ThemedComboBox models = new(), theme = new(), acceleration = new(), cacheK = new(), cacheV = new(), gpu = new(), backendChoice = new(), runtimeChoice = new(), effort = new(), ngram = new(), memorySafety = new(), customAction = new(), defaultMemorySafety = new(), turboPreset = new(), turboK = new(), turboV = new();
-    readonly ThemedNumericUpDown context = new(), threads = new(), batch = new(), ubatch = new(), draft = new(), draftPMin = new(), temperature = new(), cpuMoeLayers = new(), workingSetLimit = new(), port = new(), customVramReserve = new(), customRamReserve = new();
-    readonly CheckBox thinking = new() { Text = "Thinking enabled", AutoSize = true }, flash = new() { Text = "Flash Attention", AutoSize = true }, cpuMoe = new() { Text = "Use hybrid MoE placement", AutoSize = true }, moeCache = new() { Text = "Dynamic GPU expert cache", AutoSize = true }, turboEnabled = new() { Text = "Use TurboQuant for this model", AutoSize = true }, showTurbo = new() { Text = "Show TurboQuant controls (Experimental)", AutoSize = true }, lan = new() { Text = "Allow connections from the local network", AutoSize = true }, autoCheck = new() { Text = "Check engine releases when opening About", AutoSize = true };
+    readonly ThemedNumericUpDown llamaParallel = new(), polyParallel = new(), context = new(), threads = new(), batch = new(), ubatch = new(), draft = new(), draftPMin = new(), temperature = new(), cpuMoeLayers = new(), workingSetLimit = new(), port = new(), customVramReserve = new(), customRamReserve = new();
+    readonly CheckBox ramKv = new() { Text = "llama.cpp: context cache in RAM", AutoSize = true };
+    readonly CheckBox thinking = new() { Text = "Thinking enabled", AutoSize = true }, flash = new() { Text = "Flash Attention", AutoSize = true }, cpuMoe = new() { Text = "Use hybrid MoE placement", AutoSize = true }, moeCache = new() { Text = "Dynamic GPU expert cache", AutoSize = true }, draftSampling = new() { Text = "Probabilistic draft verification", AutoSize = true }, turboEnabled = new() { Text = "Use TurboQuant for this model", AutoSize = true }, showTurbo = new() { Text = "Show TurboQuant controls (Experimental)", AutoSize = true }, lan = new() { Text = "Allow connections from the local network", AutoSize = true }, autoCheck = new() { Text = "Check engine releases when opening About", AutoSize = true };
     readonly TextBox custom = new(), projector = new(), template = new(), draftModel = new(), key = new() { UseSystemPasswordChar = true }, modelFolder = new();
+    // Experimental PolyStrata engine switch (PolyStrata.cs); off by default.
+    readonly CheckBox showPoly = new() { Text = "Enable PolyStrata engine", AutoSize = true };
+    readonly TextBox polyRoot = new() { Width = 360 }, basaltRoot = new() { Width = 360 }, basaltPack = new() { Width = 360 };
+    readonly ThemedComboBox engineQuick = new();   // footer llama.cpp / PolyStrata switch for PolyStrata-capable models
+    readonly Label polyVersion = new() { AutoSize = true, Text = "PolyStrata version: not checked" };
+    // Ollama-compatible API on its own port (Ollama.cs); the footer switch and the Network page share one setting.
+    readonly CheckBox ollama = new() { Text = $"Ollama API on port {Ollama.Port} (starts at sign-in while on)", AutoSize = true }, ollamaQuick = new() { Text = "Ollama API", AutoSize = true, Margin = new Padding(3, 8, 10, 0) }, ollamaTailnet = new() { Text = "Share it on my Tailscale network", AutoSize = true }, ollamaRequireKey = new() { Text = "Require an API key (for apps that can send one)", AutoSize = true }, ollamaDebug = new() { Text = "Debug log (only while troubleshooting; never chat text)", AutoSize = true };
+    readonly TextBox ollamaKey = new() { UseSystemPasswordChar = true, ReadOnly = true };
+    readonly Label ollamaStatus = Label("Ollama API: off");
+    readonly System.Windows.Forms.Timer ollamaTimer = new() { Interval = 5000 };
+    bool ollamaSyncing, ollamaRefreshing; Ollama.Tailnet? tailnet; DateTime ollamaRestarted;
     readonly CompactTrackBar contextSlider = new(), cacheKSlider = new(), cacheVSlider = new();
     readonly Label hardwareText = Label("Detecting hardware…"), modelTitle = Label("Add a GGUF to begin", 11.5f), modelDetails = Secondary(""), memory = Label(""), compatibility = Secondary(""), compatibilitySummary = Secondary(""), placement = Secondary("CPU placement: Unknown"), accelerationSummary = Secondary("Acceleration: Detecting…"), effectiveCache = Secondary("Effective cache: ordinary K/V settings"), runtimeSummary = Secondary("Runtime: Bundled"), status = Label("Stopped"), network = Label(""), version = Label("Checking bundled engine…"), updateStatus = Label(""), notice = Secondary(""), contextHint = Secondary("");
     readonly TextBox logs = new() { Multiline = true, ReadOnly = true, ScrollBars = ScrollBars.Both, WordWrap = false, Dock = DockStyle.Fill };
@@ -71,10 +83,40 @@ public sealed class MainForm : Form
         var footer = new TableLayoutPanel { Dock = DockStyle.Top, AutoSize = true, RowCount = 2, ColumnCount = 1, Margin = new Padding(0, 7, 0, 0) };
         var actions = Flow();
         start = Button("Start", async () => await Start(false));
-        restart = Button("Restart", async () => { await runtime.Stop(); await Start(false); });
-        stop = Button("Stop / Unload", async () => await Run(async () => { await runtime.Stop(); hardware = await Task.Run(Hardware.Detect); UpdateHardwareText(); RefreshEstimates(); UpdateStatus(); }));
+        restart = Button("Restart", async () => { await runtime.Stop(); _ = CleanVisionCache(afterStop: true); await Start(false); });
+        stop = Button("Stop / Unload", async () => await Run(async () =>
+        {
+            if (!runtime.Active && runtime.CanStopExisting)
+            {
+                // A server for one of these models that this launcher did not start (a script or another tool may rely on it).
+                if (MessageBox.Show(this, $"{runtime.LiveProfile!.Name} is running on port {store.Value.Port}, but this launcher did not start it. A script or another tool may be using it.\n\nStop it anyway?",
+                    "Stop server", MessageBoxButtons.YesNo, MessageBoxIcon.Warning, MessageBoxDefaultButton.Button2) != DialogResult.Yes)
+                    return;
+                await runtime.StopExisting();
+                notice.Text = "";
+            }
+            else
+                await runtime.Stop();
+            _ = CleanVisionCache(afterStop: true);
+            hardware = await Task.Run(Hardware.Detect); UpdateHardwareText(); RefreshEstimates(); UpdateStatus();
+        }));
         save = Button("Save", () => Save());
-        actions.Controls.AddRange(new Control[] { start, restart, stop, save, status });
+        Combo(engineQuick, new[] { "llama.cpp", "PolyStrata", "Basalt" }, width: 118);
+        engineQuick.AccessibleName = "Engine";
+        engineQuick.Visible = false;
+        tips.SetToolTip(engineQuick, "Engine for this model. PolyStrata is offered for the MoE models it supports while it is enabled under Advanced; switching keeps the same port, context and KV cache settings.");
+        engineQuick.SelectedIndexChanged += async (_, _) =>
+        {
+            if (loading || Selected == null)
+                return;
+            loading = true;
+            runtimeChoice.SelectedItem = engineQuick.Text == "PolyStrata" ? PolyStrata.Runtime : engineQuick.Text == "Basalt" ? Basalt.Runtime : EngineManager.BundledRuntime;
+            loading = false;
+            await Run(ChangeRuntime);
+            SyncEngineQuick();
+        };
+        tips.SetToolTip(ollamaQuick, $"Ollama's API on port {Ollama.Port} for apps that only accept Ollama. It answers with the loaded model through this server, whose own port and API stay as they are. Details on the Network page.");
+        actions.Controls.AddRange(new Control[] { start, restart, stop, save, engineQuick, ollamaQuick, status });
         footer.Controls.Add(actions, 0, 0);
         footer.Controls.Add(notice, 0, 1);
         root.Controls.Add(footer, 0, 3);
@@ -88,7 +130,7 @@ public sealed class MainForm : Form
         theme.SelectedItem = store.Value.Theme;
         theme.SelectedIndexChanged += (_, _) => { store.Value.Theme = theme.Text; ApplyTheme(); if (!loading) store.Save(); };
         models.SelectedIndexChanged += async (_, _) => { if (loading) return; await SelectModel(); };
-        foreach (var c in new Control[] { threads, batch, ubatch, draft, draftPMin, temperature, cpuMoeLayers, workingSetLimit, port, customVramReserve, customRamReserve })
+        foreach (var c in new Control[] { llamaParallel, polyParallel, threads, batch, ubatch, draft, draftPMin, temperature, cpuMoeLayers, workingSetLimit, port, customVramReserve, customRamReserve })
             ((NumericUpDown)c).ValueChanged += (_, _) => Changed();
         context.ValueChanged += (_, _) => { if (!loading) { SyncContextSlider(); Changed(); } };
         foreach (var c in new[] { gpu, acceleration, effort, ngram, customAction, turboPreset, turboK, turboV })
@@ -104,10 +146,16 @@ public sealed class MainForm : Form
         gpu.TextChanged += (_, _) => Changed();
         thinking.CheckedChanged += (_, _) => Changed();
         flash.CheckedChanged += (_, _) => Changed();
+        ramKv.CheckedChanged += (_, _) => Changed();
         cpuMoe.CheckedChanged += (_, _) => Changed();
         moeCache.CheckedChanged += (_, _) => Changed();
+        draftSampling.CheckedChanged += (_, _) => Changed();
         turboEnabled.CheckedChanged += (_, _) => Changed();
         showTurbo.CheckedChanged += ShowTurboChanged;
+        showPoly.CheckedChanged += ShowPolyChanged;
+        polyRoot.Leave += (_, _) => { if (!loading && store.Value.PolyStrataRoot != polyRoot.Text.Trim()) { store.Value.PolyStrataRoot = polyRoot.Text.Trim(); store.Save(); } };
+        basaltRoot.Leave += (_, _) => { if (!loading && store.Value.BasaltRoot != basaltRoot.Text.Trim()) { store.Value.BasaltRoot = basaltRoot.Text.Trim(); store.Save(); } };
+        basaltPack.Leave += (_, _) => { if (!loading && Selected != null && Selected.BasaltPack != basaltPack.Text.Trim()) { Selected.BasaltPack = basaltPack.Text.Trim(); store.Save(); } };
         lan.CheckedChanged += (_, _) => Changed();
         foreach (var box in new[] { custom, projector, template, draftModel, modelFolder })
             box.TextChanged += (_, _) => Changed();
@@ -492,6 +540,9 @@ public sealed class MainForm : Form
         Combo(gpu, new[] { "ALL", "64", "48", "32", "16", "0" }, true, 82);
         PairRow(performanceColumn, Field("CPU", Num(threads, 1, 1024)), Field("GPU", gpu));
         PairRow(performanceColumn, Field("Batch", Num(batch, 1, 65536)), Field("UBatch", Num(ubatch, 1, 65536)));
+        Row(performanceColumn, "llama.cpp slots", Num(llamaParallel, 1, 128), "Maximum simultaneous requests for llama.cpp. Its context is shared across slots: increasing this number reduces context per request unless total context is increased. More slots can require more memory. Save and restart to apply.");
+        Row(performanceColumn, "PolyStrata / Basalt slots", Num(polyParallel, 1, 8), "Maximum simultaneous requests for PolyStrata or Basalt. Each slot uses memory; extra requests wait. Save and restart to apply.");
+        Add(performanceColumn, Flow(ramKv, Info("For llama.cpp only: keep the context (KV) cache in system RAM instead of GPU memory. This frees VRAM but uses more RAM and can slow inference, especially with long contexts. Memory estimates may not reflect this placement. Save and restart to apply.")));
         Add(performanceColumn, Field(flash));
         Add(performanceColumn, Flow(placement, Info("GPU offload and CPU placement share one setting. CPU placement is derived when the model layout is known; hybrid or incomplete metadata remains approximate or Unknown.")));
         Row(performanceColumn, "Memory safety", memorySafetyField);
@@ -525,6 +576,73 @@ public sealed class MainForm : Form
         Add(page, Flow(Button("Copy local URL", () => { RequireLiveConnection(); Clipboard.SetText($"http://127.0.0.1:{store.Value.Port}/v1"); }), Button("Copy LAN URL", () => { RequireLiveConnection(); if (!store.Value.Lan) throw new InvalidOperationException("LAN access is disabled on the running server."); Clipboard.SetText($"http://{Integration.LanAddress()}:{store.Value.Port}/v1"); }), Button("Copy API key", () => { RequireLiveConnection(); Clipboard.SetText(store.Value.ApiKey); }), Button("Copy model ID", () => { RequireLiveConnection(); Clipboard.SetText(runtime.LiveModelId); })));
         Add(page, Flow(Button("Regenerate key", () => { if (runtime.Active) throw new InvalidOperationException("Stop the server before changing its API key."); store.Value.ApiKey = Settings.NewKey(); key.Text = store.Value.ApiKey; store.Save(); notice.Text = "New key saved. Update API clients; imported Qwen integration can be synchronized below."; }), Button("Apply / repair LAN firewall", async () => { Save(); if (!store.Value.Lan) throw new InvalidOperationException("Enable LAN before applying a firewall rule."); await Integration.Firewall(engine.Executable(backend, Selected), store.Value.Port); notice.Text = "LocalSubnet-only firewall rule applied."; })));
         Add(page, Label("LAN binds 0.0.0.0 when enabled. Apply / repair requests administrator access only to create the Windows Firewall rule. Local Qwen Code continues using 127.0.0.1. Restart the server to apply network changes."));
+        Add(page, Section("Model API on Tailscale"));
+        Add(page, Info("Share the model API privately with your Tailscale devices. Works with PolyStrata and llama.cpp; the existing server API key is required. Sharing stays on while the launcher is closed."));
+        Add(page, Flow(Button("Share / repair model API", async () => await Run(async () =>
+        {
+            RequireLiveConnection();
+            await ModelTailnet.Share(store.Value);
+            store.Value.ModelTailscale = true;
+            store.Save();
+            var address = await Ollama.TailnetAddress();
+            notice.Text = $"Model API shared: http://{address.Ip}:{store.Value.Port}/v1 (use the server API key).";
+        })), Button("Stop sharing model API", async () => await Run(async () =>
+        {
+            await ModelTailnet.Stop(store.Value.ModelTailscalePort > 0 ? store.Value.ModelTailscalePort : store.Value.Port);
+            store.Value.ModelTailscale = false;
+            store.Save();
+            notice.Text = "Model API sharing stopped.";
+        }))));
+        Add(page, Section("Ollama API"));
+        Add(page, ollama);
+        Add(page, ollamaTailnet);
+        Add(page, ollamaRequireKey);
+        Row(page, "Ollama API key", ollamaKey);
+        Add(page, ollamaDebug);
+        Add(page, ollamaStatus);
+        Add(page, Flow(Button("Copy Ollama URL", () => Clipboard.SetText(Ollama.LocalUrl)), Button("Copy Tailscale URL", async () =>
+        {
+            if (!store.Value.OllamaEnabled || !store.Value.OllamaTailscale)
+                throw new InvalidOperationException("Turn on the Ollama API and Tailscale sharing first.");
+            tailnet ??= await Ollama.TailnetAddress();
+            if (tailnet.Problem != null)
+                throw new InvalidOperationException(tailnet.Problem);
+            Clipboard.SetText(tailnet.Url);
+        }), Button("Open Ollama log", () => { string log = Ollama.LogFile(store.Root); if (!File.Exists(log)) throw new FileNotFoundException("The Ollama API has not written a log yet."); Process.Start(new ProcessStartInfo(log) { UseShellExecute = true }); })));
+        Add(page, Flow(Button("Copy Ollama key", () => { if (!store.Value.OllamaRequireKey) throw new InvalidOperationException("Turn on \"Require an API key\" first."); Clipboard.SetText(store.Value.OllamaApiKey); }), Button("New Ollama key", () =>
+        {
+            if (!store.Value.OllamaRequireKey)
+                throw new InvalidOperationException("Turn on \"Require an API key\" first.");
+            store.Value.OllamaApiKey = ollamaKey.Text = Ollama.NewKey();
+            store.Save();
+            notice.Text = "New Ollama API key saved and in effect now. Update the apps that use it.";
+        })));
+        Add(page, Label($"For apps that only accept Ollama. It has its own port, {Ollama.Port}, and answers with the loaded model through the server above, whose port, API and key stay as they are. It follows model, port and key changes by itself and keeps running while this window is closed. Tailscale sharing makes it reachable from your tailnet devices only, through Tailscale (no firewall change). Like Ollama it asks for no API key unless you require one; apps send it as \"Authorization: Bearer <key>\", or in a URL as http://ollama:<key>@host:{Ollama.Port}. Key changes apply at once, without a restart."));
+        ollamaRequireKey.CheckedChanged += (_, _) =>
+        {
+            if (ollamaSyncing)
+                return;
+            if (ollamaRequireKey.Checked && store.Value.OllamaApiKey.Length == 0)
+                store.Value.OllamaApiKey = Ollama.NewKey();
+            store.Value.OllamaRequireKey = ollamaRequireKey.Checked;
+            store.Save();
+            ShowOllamaChoice(store.Value.OllamaEnabled, store.Value.OllamaTailscale);
+            notice.Text = ollamaRequireKey.Checked ? "The Ollama API now requires its key. Copy it into the apps that use it." : "The Ollama API no longer requires a key.";
+            _ = RefreshOllama();
+        };
+        ollamaDebug.CheckedChanged += (_, _) =>
+        {
+            if (ollamaSyncing)
+                return;
+            store.Value.OllamaDebugLog = ollamaDebug.Checked;
+            store.Save();
+            notice.Text = ollamaDebug.Checked ? "Ollama debug log on: one line of request details per request (never chat text). Turn it off when done." : "Ollama debug log off: only start, stop and errors are logged.";
+            _ = RefreshOllama();
+        };
+        ollama.CheckedChanged += async (_, _) => await SetOllama(ollama.Checked, store.Value.OllamaTailscale);
+        ollamaQuick.CheckedChanged += async (_, _) => await SetOllama(ollamaQuick.Checked, store.Value.OllamaTailscale);
+        ollamaTailnet.CheckedChanged += async (_, _) => await SetOllama(store.Value.OllamaEnabled || ollamaTailnet.Checked, ollamaTailnet.Checked);
+        ollamaTimer.Tick += async (_, _) => await RefreshOllama();
         Add(page, Section("Existing Qwen Code integration"));
         Add(page, Flow(Button("Sync Qwen Code settings", async () =>
         {
@@ -556,7 +674,8 @@ public sealed class MainForm : Form
         draftPMin.Maximum = 1;
         draftPMin.Width = 82;
         Row(mtpStack, "MTP confidence", draftPMin, "The draft head stops proposing tokens below this confidence. 0.75 is the quality-first value recommended for this head; lowering it may draft more tokens but can reduce acceptance or speed.");
-        Row(mtpStack, "Draft-head file", draftModel, "Select a small GGUF MTP head made for this exact base model. The launcher's learned PLE metadata is separate from speculative MTP and is not treated as a draft head.");
+        Add(mtpStack, Flow(draftSampling, Info("Verifies drafted tokens by rejection sampling instead of an exact match. Output follows the same distribution as without MTP, and more drafted tokens are accepted at temperatures above 0. Requires an engine that offers --spec-draft-sampling (the bundled engine from build 12017; not the TurboQuant / Flash-Next runtime). Measured on the 27B NVFP4 with 3 draft tokens and confidence 0: 147 tok/s against 142 without it.")));
+        Row(mtpStack, "Draft-head file", draftModel, "Select a small GGUF MTP head made for this exact base model, or a DFlash 2 drafter for it (its GGUF architecture is dflash), which runs as llama.cpp's draft-dflash and drafts a whole block per pass; for DFlash 2, 7 draft tokens and N-gram on are the measured best on the 27B. The launcher's learned PLE metadata is separate from speculative MTP and is not treated as a draft head.");
         Add(mtpStack, Flow(Button("Browse MTP head", () => BrowseFile(draftModel, "GGUF MTP draft head|*.gguf")), Button("Clear MTP head", () => draftModel.Clear())));
         mtpPanel.Controls.Add(mtpStack);
         Add(page, mtpPanel);
@@ -573,10 +692,48 @@ public sealed class MainForm : Form
         temperature.AccessibleName = "Temperature";
         Row(page, "Temperature", temperature, "Controls response variety. Lower values are more predictable; higher values are more varied. Saved per model and sent to Qwen Code. Qwen defaults use 0.70 with thinking off and 1.00 with thinking on; you can edit either value.");
         Add(page, Flow(Button("Use Qwen temperature", () => { temperature.Value = thinking.Checked ? 1.00m : 0.70m; Changed(); })));
+        Add(page, Section("PolyStrata engine"));
+        Add(page, Flow(showPoly, Info("PolyStrata (github.com/VecSzn/PolyStrata) is an alternative engine for the large MoE models it implements, such as Qwen3.8-Flash-Next. When enabled it appears under Model runtime for those models only; dense models such as Qwen3.8-27B and NVFP4 files keep using llama.cpp. It serves the same API on the same port, bound to this PC only. Install it and run its setup for the model first; the launcher starts, checks and stops its server.")));
+        Row(page, "PolyStrata folder", polyRoot);
+        Add(page, Flow(polyVersion,
+            Button("Check PolyStrata update", async () => await Run(async () =>
+            {
+                string installed = await PolyStrata.InstalledVersion(store.Value.PolyStrataRoot), latest = await PolyStrata.LatestRelease();
+                polyVersion.Text = $"PolyStrata version: {installed} · latest release {latest}";
+                notice.Text = installed == latest ? "PolyStrata is up to date." : $"PolyStrata {latest} is available. Stop the server, then choose Update PolyStrata.";
+            })),
+            Button("Update PolyStrata", async () => await Run(async () =>
+            {
+                if (runtime.Active || runtime.ExistingServer)
+                    throw new InvalidOperationException("Stop the server before updating PolyStrata.");
+                string latest = await PolyStrata.LatestRelease(), installed = await PolyStrata.InstalledVersion(store.Value.PolyStrataRoot);
+                if (installed == latest) { notice.Text = $"PolyStrata {latest} is already installed."; return; }
+                if (MessageBox.Show(this, $"Update PolyStrata from {installed} to {latest}? The launcher checks out that release and runs PolyStrata's own updater (engine, Python packages, model settings). Model files are not changed; Roll back returns to {installed}.", "Update PolyStrata", MessageBoxButtons.YesNo, MessageBoxIcon.Information) != DialogResult.Yes)
+                    return;
+                notice.Text = $"Updating PolyStrata to {latest}… this can take several minutes.";
+                await PolyStrata.Update(store.Value.PolyStrataRoot, latest, line => runtime.AppendExternalLog("PolyStrata update", line));
+                polyVersion.Text = $"PolyStrata version: {latest}";
+                notice.Text = $"PolyStrata updated to {latest}. Start a PolyStrata model to confirm it; Roll back returns to {installed}.";
+            })),
+            Button("Roll back PolyStrata", async () => await Run(async () =>
+            {
+                if (runtime.Active || runtime.ExistingServer)
+                    throw new InvalidOperationException("Stop the server before rolling back PolyStrata.");
+                string previous = await PolyStrata.Rollback(store.Value.PolyStrataRoot, line => runtime.AppendExternalLog("PolyStrata rollback", line));
+                polyVersion.Text = $"PolyStrata version: {previous}";
+                notice.Text = $"PolyStrata rolled back to {previous}.";
+            }))));
+        Add(page, Flow(Button("Choose PolyStrata folder", () => { using var d = new FolderBrowserDialog { InitialDirectory = Directory.Exists(polyRoot.Text) ? polyRoot.Text : @"C:\" }; if (d.ShowDialog(this) == DialogResult.OK) { polyRoot.Text = d.SelectedPath; store.Value.PolyStrataRoot = d.SelectedPath; store.Save(); notice.Text = PolyStrata.InstallProblem(d.SelectedPath) ?? $"PolyStrata found with {PolyStrata.Configs(d.SelectedPath).Count()} installed model config(s)."; } })));
         Add(page, Section("Experimental features"));
         Add(page, Flow(showTurbo, Info("Enables the per-model TurboQuant controls on the Model page. TurboQuant uses a pinned experimental native CUDA runtime to compress K/V cache memory. It never modifies model weights. Turning this visibility switch off requires resolving any model that still has TurboQuant enabled.")));
+        Add(page, Section("Basalt engine"));
+        Add(page, Info("Basalt runs Qwen3.8 Flash-Next on a Blackwell GPU using a separate .basalt model pack. Choose a pack converted from this model with its image projector and MTP drafter."));
+        Row(page, "Basalt folder", basaltRoot);
+        Add(page, Flow(Button("Choose Basalt folder", () => { using var d = new FolderBrowserDialog { InitialDirectory = Directory.Exists(basaltRoot.Text) ? basaltRoot.Text : @"C:\AI" }; if (d.ShowDialog(this) == DialogResult.OK) { basaltRoot.Text = store.Value.BasaltRoot = d.SelectedPath; store.Save(); } })));
+        Row(page, "Basalt model pack", basaltPack);
+        Add(page, Flow(Button("Choose Basalt pack", () => { if (Selected == null) throw new InvalidOperationException("Select a model first."); using var d = new OpenFileDialog { Filter = "Basalt model pack|*.basalt", CheckFileExists = true }; if (d.ShowDialog(this) == DialogResult.OK) { basaltPack.Text = Selected.BasaltPack = d.FileName; store.Save(); notice.Text = "Basalt pack saved for this model."; } })));
         Add(page, Section("Engine & hardware"));
-        Row(page, "Model runtime", Combo(runtimeChoice, new[] { "Bundled", "TurboQuant / Flash-Next (Experimental)" }, width: 300), "Runtime choice is saved per model. The experimental runtime adds Qwen3.8-Flash-Next, combined speculative decoding, and native TurboQuant support. TurboQuant can remain off while using this runtime for Flash-Next compatibility.");
+        Row(page, "Model runtime", Combo(runtimeChoice, new[] { "Bundled", "TurboQuant / Flash-Next (Experimental)" }, width: 300), "Runtime choice is saved per model. Bundled is the updatable upstream llama.cpp engine. The TurboQuant / Flash-Next runtime adds combined speculative decoding and native TurboQuant support. PolyStrata appears when enabled above, for the MoE models it supports.");
         Add(page, runtimeSummary);
         Row(page, "Backend", Combo(backendChoice, new[] { "Auto", "CUDA", "Vulkan", "CPU" }), "Auto probes available devices. NVIDIA uses CUDA when its driver supports the bundled runtime; other GPUs try Vulkan. CPU is the fallback. GPU drivers are provided by your hardware vendor.");
         Add(page, Flow(cpuMoe, Info("For Flash-Next on a 32 GB GPU, hybrid placement permanently keeps the selected number of early expert layers in RAM and places the remaining expert layers on CUDA. Unlike a dynamic expert cache, permanent offload also reduces RAM traffic while processing large Qwen Code prompts.")));
@@ -746,9 +903,99 @@ public sealed class MainForm : Form
         await Run(async () => { hardware = await Task.Run(Hardware.Detect); backend = await engine.Resolve(store.Value.Backend, hardware); UpdateHardwareText(); probe = await engine.Inspect(backend); version.Text = VersionText(); await ReloadModels(); if (!runtime.ExistingServer && string.IsNullOrWhiteSpace(notice.Text)) notice.Text = store.Notice; if (!store.Value.WelcomeDone) { using var welcome = new Form { Text = "Welcome to llama.cpp Launcher", Font = Font, Size = new Size(610, 390), StartPosition = FormStartPosition.CenterParent, AutoScaleMode = AutoScaleMode.Dpi }; var stack = new TableLayoutPanel { Dock = DockStyle.Fill, AutoSize = true, Padding = new Padding(24), ColumnCount = 1 }; welcome.Controls.Add(stack); Add(stack, Label("Your local model workspace", 18)); Add(stack, Label(hardware.Summary + "\nBackend: " + backend)); Add(stack, Button("Choose model folder", () => { using var f = new FolderBrowserDialog(); if (f.ShowDialog(welcome) == DialogResult.OK) store.Value.ModelsDirectory = f.SelectedPath; })); Add(stack, Button("Ready — add a model", () => welcome.Close())); welcome.ShowDialog(this); store.Value.WelcomeDone = true; store.Save(); modelFolder.Text = store.Value.ModelsDirectory; } var recovery = store.Value.StartupRecovery; if (!runtime.ExistingServer && !runtime.Active && Selected != null && store.Value.StartupFailed && recovery?.ProfileId == Selected.Id) { string cause = string.IsNullOrWhiteSpace(recovery.FirstActionableCause) ? "No actionable stderr line was captured." : recovery.FirstActionableCause; notice.Text = "Previous startup failed for this model. Safe settings keep its runtime and GPU backend while leaving the saved profile intact."; var choice = MessageBox.Show(this, $"Previous startup failed for this model.\n\nFirst cause: {cause}\nRuntime: {recovery.RuntimeId}\nBackend: {recovery.Backend}\n\nYes: retry with temporary safe settings\nNo: keep settings and retry using Start\nCancel: stay stopped", "Startup recovery", MessageBoxButtons.YesNoCancel, MessageBoxIcon.Warning); if (choice == DialogResult.Yes) await Start(true); } });
         loading = false;
         UpdateStatus();
+        ShowOllamaChoice(store.Value.OllamaEnabled, store.Value.OllamaTailscale);
+        if (store.Value.ModelTailscale)
+            await Run(async () => { await ModelTailnet.Share(store.Value); store.Save(); });
+        if (store.Value.OllamaEnabled)
+            try { await Ollama.Apply(store.Value, store.Root, true, store.Value.OllamaTailscale); } // also repairs the sign-in entry after an update
+            catch (Exception ex) { notice.Text = "Ollama API: " + ex.Message; }
+        await RefreshOllama();
+        ollamaTimer.Start();
+        await CleanVisionCache();                       // also what a crashed or killed server left
+    }
+    // PolyStrata's encoded pictures of servers that have ended (PolyStrata.CleanVisionCache), at Stop and on opening.
+    // A stopped server's processes take a moment to end, and its directory is kept until they have: after a Stop
+    // this tries again for up to 10 seconds.
+    async Task CleanVisionCache(bool afterStop = false)
+    {
+        try
+        {
+            string root = store.Value.PolyStrataRoot;
+            for (int i = 0; i < (afterStop ? 20 : 1); i++)
+            {
+                if (await Task.Run(() => PolyStrata.CleanVisionCache(root)) == 0)
+                    return;
+                await Task.Delay(500);
+            }
+        }
+        catch (Exception) { } // best effort: it never holds up Stop
+    }
+    // The Ollama API switches: running and starting at sign-in while on, shared on the tailnet while both are on.
+    async Task SetOllama(bool on, bool share)
+    {
+        if (ollamaSyncing)
+            return;
+        ShowOllamaChoice(on, share);
+        ollama.Enabled = ollamaQuick.Enabled = ollamaTailnet.Enabled = false;
+        ollamaStatus.Text = on ? "Ollama API: starting…" : "Ollama API: stopping…";
+        try
+        {
+            await Ollama.Apply(store.Value, store.Root, on, share);
+            store.Value.OllamaEnabled = on;
+            store.Value.OllamaTailscale = share;
+            store.Save();
+            tailnet = null;
+        }
+        catch (Exception ex)
+        {
+            ShowOllamaChoice(store.Value.OllamaEnabled, store.Value.OllamaTailscale);
+            ShowError(ex);
+        }
+        finally { ollama.Enabled = ollamaQuick.Enabled = ollamaTailnet.Enabled = true; }
+        await RefreshOllama();
+    }
+    void ShowOllamaChoice(bool on, bool share)
+    {
+        ollamaSyncing = true;
+        ollama.Checked = ollamaQuick.Checked = on;
+        ollamaTailnet.Checked = share;
+        ollamaRequireKey.Checked = store.Value.OllamaRequireKey;
+        ollamaDebug.Checked = store.Value.OllamaDebugLog;
+        ollamaKey.Text = store.Value.OllamaRequireKey ? store.Value.OllamaApiKey : "";
+        ollamaSyncing = false;
+    }
+    async Task RefreshOllama()
+    {
+        if (ollamaRefreshing || closing)
+            return;
+        ollamaRefreshing = true;
+        try
+        {
+            var s = store.Value;
+            var state = await Ollama.Probe();
+            if (s.OllamaEnabled && state == Ollama.Status.Off && DateTime.UtcNow - ollamaRestarted > TimeSpan.FromSeconds(30))
+            {
+                ollamaRestarted = DateTime.UtcNow;     // on, but it was stopped or ended: start it again
+                try { state = await Ollama.Start(s, store.Root); } catch (Exception) { }
+            }
+            if (s.OllamaEnabled && s.OllamaTailscale && tailnet == null)
+                tailnet = await Ollama.TailnetAddress();
+            string model = runtime.Active || runtime.ExistingServer ? $"the server on port {s.Port}" : $"port {s.Port} (start a model to use it)";
+            ollamaStatus.Text = state switch
+            {
+                Ollama.Status.PortTaken => $"Ollama API: port {Ollama.Port} is used by another program (Ollama itself?). Quit it to use this one.",
+                Ollama.Status.Running when !s.OllamaEnabled => $"Ollama API: running, started outside this launcher. Turn it on here to manage it.",
+                Ollama.Status.Running => $"Ollama API: on at {Ollama.LocalUrl}, answering through {model}" + (s.OllamaRequireKey ? ", API key required" : "") + (s.OllamaDebugLog ? ", DEBUG LOG ON" : "")
+                    + (!s.OllamaTailscale ? "" : tailnet?.Problem is string problem ? "\nTailscale: " + problem : $"\nTailscale: {tailnet!.Url}" + (tailnet.Name.Length > 0 ? $" or http://{tailnet.Name}:{Ollama.Port}" : "")),
+                _ => s.OllamaEnabled ? "Ollama API: on, but not answering. Open the Ollama log to see why." : "Ollama API: off",
+            };
+        }
+        catch (Exception ex) { ollamaStatus.Text = "Ollama API: " + ex.Message; }
+        finally { ollamaRefreshing = false; }
     }
     async Task ReloadModels()
     {
+        var pruned = store.PruneMissingModels(runtime?.LiveProfile?.Id);
         loading = true;
         models.Items.Clear();
         foreach (var p in store.Value.Models)
@@ -757,6 +1004,10 @@ public sealed class MainForm : Form
         theme.SelectedItem = store.Value.Theme;
         backendChoice.SelectedItem = store.Value.Backend;
         showTurbo.Checked = store.Value.ShowTurboQuantControls;
+        showPoly.Checked = store.Value.PolyStrataEnabled;
+        polyRoot.Text = store.Value.PolyStrataRoot;
+        basaltRoot.Text = store.Value.BasaltRoot;
+        SyncRuntimeChoices();
         defaultMemorySafety.SelectedItem = store.Value.DefaultMemorySafety;
         port.Value = store.Value.Port;
         lan.Checked = store.Value.Lan;
@@ -765,6 +1016,9 @@ public sealed class MainForm : Form
         autoCheck.Checked = store.Value.CheckUpdatesOnOpen;
         loading = false;
         await SelectModel();
+        if (pruned.Count > 0)
+            notice.Text = $"Removed {pruned.Count} model(s) whose GGUF file no longer exists: {string.Join(", ", pruned.Select(p => p.Name))}. "
+                + "Their settings are kept in removed-models.json; adding the same file again starts a fresh profile.";
     }
     async Task SelectModel()
     {
@@ -818,6 +1072,8 @@ public sealed class MainForm : Form
         var o = p.Options;
         context.Maximum = info?.NativeContext > 0 ? Math.Min(1048576, Math.Max(info.NativeContext, o.I("ContextSize"))) : 1048576;
         context.Value = Math.Clamp(o.I("ContextSize", 4096), 256, context.Maximum);
+        llamaParallel.Value = Math.Clamp(o.I("ParallelSlots", 1), 1, 128);
+        polyParallel.Value = Math.Clamp(o.I("PolyParallelSlots", PolyStrata.ReadParallel(p.PolyStrataConfig)), 1, 8);
         EnsureComboValue(cacheK, o.S("CacheK"));
         EnsureComboValue(cacheV, o.S("CacheV"));
         gpu.Text = o.S("GpuLayers");
@@ -826,9 +1082,11 @@ public sealed class MainForm : Form
         ubatch.Value = Math.Clamp(o.I("UBatchSize", 128), 1, 65536);
         draft.Value = Math.Clamp(o.I("MtpDraftMax", 3), 1, 16);
         draftPMin.Value = Math.Clamp((decimal)o.D("MtpDraftPMin", 0.75), draftPMin.Minimum, draftPMin.Maximum);
+        draftSampling.Checked = o.S("MtpDraftSampling") == "probabilistic";
         thinking.Checked = o.B("Thinking");
         temperature.Value = Math.Clamp((decimal)o.D("Temperature", 0.7), 0, 2);
         flash.Checked = o.B("FlashAttention");
+        ramKv.Checked = o.B("ContextCacheInRam");
         cpuMoe.Checked = o.B("CpuMoe");
         cpuMoeLayers.Value = Math.Clamp(o.I("CpuMoeLayers", 36), (int)cpuMoeLayers.Minimum, (int)cpuMoeLayers.Maximum);
         moeCache.Checked = o.B("MoeCacheEnabled");
@@ -837,6 +1095,7 @@ public sealed class MainForm : Form
         acceleration.SelectedItem = p.Acceleration;
         ngram.SelectedItem = p.Ngram;
         draftModel.Text = p.DraftModel;
+        basaltPack.Text = p.BasaltPack;
         runtimeChoice.SelectedItem = p.RuntimeId;
         turboEnabled.Checked = p.TurboQuantEnabled;
         turboPreset.SelectedItem = p.TurboQuantPreset;
@@ -878,6 +1137,8 @@ public sealed class MainForm : Form
         if (p.Legacy && o.I("ContextSize") != (int)context.Value)
             o["MaxOutputTokens"] = Math.Min(32768, Math.Max(128, (int)context.Value / 2));
         o["ContextSize"] = (int)context.Value;
+        o["ParallelSlots"] = (int)llamaParallel.Value;
+        o["PolyParallelSlots"] = (int)polyParallel.Value;
         o["CacheK"] = cacheK.Text;
         o["CacheV"] = cacheV.Text;
         o["GpuLayers"] = gpu.Text;
@@ -887,9 +1148,11 @@ public sealed class MainForm : Form
         o["UBatchSize"] = (int)ubatch.Value;
         o["MtpDraftMax"] = (int)draft.Value;
         o["MtpDraftPMin"] = (double)draftPMin.Value;
+        o["MtpDraftSampling"] = draftSampling.Checked ? "probabilistic" : "greedy";
         p.SetThinking(thinking.Checked);
         o["Temperature"] = (double)temperature.Value;
         o["FlashAttention"] = flash.Checked;
+        o["ContextCacheInRam"] = ramKv.Checked;
         o["CpuMoe"] = cpuMoe.Checked;
         o["CpuMoeLayers"] = (int)cpuMoeLayers.Value;
         o["MoeCacheEnabled"] = moeCache.Checked;
@@ -900,6 +1163,8 @@ public sealed class MainForm : Form
         p.Acceleration = acceleration.Text;
         p.Ngram = ngram.Text;
         p.DraftModel = draftModel.Text;
+        p.BasaltPack = basaltPack.Text.Trim();
+        s.BasaltRoot = basaltRoot.Text.Trim();
         p.RuntimeId = runtimeChoice.Text;
         p.TurboQuantEnabled = turboEnabled.Checked;
         p.TurboQuantPreset = turboPreset.Text;
@@ -991,6 +1256,45 @@ public sealed class MainForm : Form
         RefreshEstimates();
         notice.Text = showTurbo.Checked ? "TurboQuant controls are now available per model on the Model page." : "TurboQuant controls hidden; ordinary K/V settings remain unchanged.";
     }
+    // The PolyStrata runtime is offered only while its experimental switch is on.
+    void SyncRuntimeChoices()
+    {
+        if (!runtimeChoice.Items.Contains(Basalt.Runtime)) runtimeChoice.Items.Add(Basalt.Runtime);
+        bool listed = runtimeChoice.Items.Contains(PolyStrata.Runtime);
+        if (showPoly.Checked && !listed)
+            runtimeChoice.Items.Add(PolyStrata.Runtime);
+        else if (!showPoly.Checked && listed)
+            runtimeChoice.Items.Remove(PolyStrata.Runtime);
+    }
+    void ShowPolyChanged(object? sender, EventArgs e)
+    {
+        if (loading)
+            return;
+        if (!showPoly.Checked && runtime.Active && Selected?.RuntimeId == PolyStrata.Runtime)
+        {
+            loading = true;
+            showPoly.Checked = true;
+            loading = false;
+            notice.Text = "Stop the PolyStrata server before turning PolyStrata off.";
+            return;
+        }
+        if (!showPoly.Checked)
+            foreach (var p in store.Value.Models.Where(p => p.RuntimeId == PolyStrata.Runtime))
+                p.RuntimeId = EngineManager.BundledRuntime;
+        if (showPoly.Checked && string.IsNullOrWhiteSpace(store.Value.PolyStrataRoot) && Directory.Exists(@"C:\AI\PolyStrata"))
+            polyRoot.Text = store.Value.PolyStrataRoot = @"C:\AI\PolyStrata";
+        store.Value.PolyStrataEnabled = showPoly.Checked;
+        store.Save();
+        loading = true;
+        SyncRuntimeChoices();
+        if (Selected != null)
+            runtimeChoice.SelectedItem = Selected.RuntimeId;
+        loading = false;
+        UpdateConditionalControls();
+        notice.Text = showPoly.Checked
+            ? PolyStrata.InstallProblem(store.Value.PolyStrataRoot) ?? "PolyStrata can now be chosen under Model runtime for the MoE models it supports."
+            : "PolyStrata turned off. Models that used it are back on the bundled llama.cpp engine.";
+    }
     async Task ChangeRuntime()
     {
         if (Selected == null || string.IsNullOrWhiteSpace(runtimeChoice.Text))
@@ -998,14 +1302,18 @@ public sealed class MainForm : Form
         if (runtime.Active)
             throw new InvalidOperationException("Stop the server before changing this model's runtime.");
         var p = Selected;
-        if (info?.Architecture.Equals("qwen4exp", StringComparison.OrdinalIgnoreCase) == true
-            && runtimeChoice.Text != EngineManager.FlashNextRuntime)
+        // A Flash-Next build pinned to the experimental llama.cpp runtime may still move to PolyStrata; only the
+        // bundled llama.cpp choice is redirected to the runtime that can load it.
+        if (info != null && engine.RequiresExperimentalRuntime(info)
+            && runtimeChoice.Text != EngineManager.FlashNextRuntime && runtimeChoice.Text != PolyStrata.Runtime && runtimeChoice.Text != Basalt.Runtime)
         {
             p.RuntimeId = EngineManager.FlashNextRuntime;
             loading = true;
             runtimeChoice.SelectedItem = p.RuntimeId;
             loading = false;
-            notice.Text = "Flash-Next cannot use the old bundled runtime because it does not recognize qwen4exp. The compatible CUDA runtime remains selected.";
+            notice.Text = info.UsesValidatedFlashNextPreset
+                ? "This Flash-Next build keeps its measured experimental runtime preset. The compatible CUDA runtime remains selected."
+                : "The installed bundled engine does not recognize qwen4exp. Update the engine, or keep the compatible CUDA runtime selected.";
             UpdateConditionalControls();
             UpdateStatus();
             return;
@@ -1024,6 +1332,44 @@ public sealed class MainForm : Form
                 loading = false;
                 return;
             }
+            p.TurboQuantEnabled = false;
+            turboEnabled.Checked = false;
+        }
+        if (runtimeChoice.Text == PolyStrata.Runtime)
+        {
+            string? problem = PolyStrata.InstallProblem(store.Value.PolyStrataRoot)
+                ?? (info != null && !PolyStrata.Supports(info)
+                    ? $"PolyStrata does not run the {info.Architecture} architecture. Dense models such as Qwen3.8-27B and NVFP4 files stay on llama.cpp."
+                    : null);
+            string? config = problem == null ? PolyStrata.MatchConfig(store.Value.PolyStrataRoot, p.Path) : null;
+            if (problem == null && config == null)
+                problem = "PolyStrata has no run config for this model yet. Run its setup for this GGUF (python setup.py --gguf-dir <folder> --no-start), then choose the runtime again.";
+            if (problem != null)
+            {
+                loading = true;
+                runtimeChoice.SelectedItem = p.RuntimeId;
+                loading = false;
+                notice.Text = problem;
+                return;
+            }
+            p.PolyStrataConfig = config!;
+            if (p.TurboQuantEnabled)
+            {
+                p.TurboQuantEnabled = false;
+                turboEnabled.Checked = false;
+            }
+        }
+        if (runtimeChoice.Text == Basalt.Runtime)
+        {
+            string root = basaltRoot.Text.Trim(), pack = basaltPack.Text.Trim();
+            string? problem = Basalt.Problem(root, pack, info);
+            if (problem != null)
+            {
+                loading = true; runtimeChoice.SelectedItem = p.RuntimeId; loading = false;
+                notice.Text = problem; return;
+            }
+            store.Value.BasaltRoot = root;
+            p.BasaltPack = pack;
             p.TurboQuantEnabled = false;
             turboEnabled.Checked = false;
         }
@@ -1066,6 +1412,7 @@ public sealed class MainForm : Form
         bool mtpActive = acceleration.Text != "Off";
         draft.Enabled = mtpActive;
         draftPMin.Enabled = mtpActive;
+        draftSampling.Enabled = mtpActive;
         draftModel.Enabled = mtpActive;
         ngram.Enabled = true;
         bool turboVisible = showTurbo.Checked;
@@ -1082,6 +1429,30 @@ public sealed class MainForm : Form
         cacheKSlider.Enabled = cacheVSlider.Enabled = true;
         customMemoryPanel.Visible = memorySafety.Text == "Custom";
         cpuMoeLayers.Enabled = workingSetLimit.Enabled = moeCache.Enabled = cpuMoe.Checked && flashNext;
+        // PolyStrata uses its own speculation, expert placement and RAM budget; only context and KV cache apply.
+        if (runtimeChoice.Text == PolyStrata.Runtime || runtimeChoice.Text == Basalt.Runtime)
+        {
+            acceleration.Enabled = draft.Enabled = draftPMin.Enabled = draftSampling.Enabled = draftModel.Enabled = ngram.Enabled = false;
+            turboEnabled.Enabled = turboPreset.Enabled = turboK.Enabled = turboV.Enabled = false;
+            cpuMoe.Enabled = cpuMoeLayers.Enabled = workingSetLimit.Enabled = moeCache.Enabled = false;
+        }
+        else
+        {
+            acceleration.Enabled = true;
+            cpuMoe.Enabled = true;
+        }
+        SyncEngineQuick();
+    }
+    void SyncEngineQuick()
+    {
+        bool offer = info != null && PolyStrata.Supports(info) && (showPoly.Checked || info.Architecture.Equals("qwen4exp", StringComparison.OrdinalIgnoreCase));
+        engineQuick.Visible = offer;
+        if (!offer || Selected == null)
+            return;
+        bool was = loading;
+        loading = true;
+        engineQuick.SelectedItem = Selected.RuntimeId == PolyStrata.Runtime ? "PolyStrata" : Selected.RuntimeId == Basalt.Runtime ? "Basalt" : "llama.cpp";
+        loading = was;
     }
     void SyncContextSlider()
     {
@@ -1161,8 +1532,8 @@ public sealed class MainForm : Form
         else
             placement.Text = "CPU placement: Unknown";
         bool mtpActive = Arguments.MtpActive(Selected, info);
-        string mtpState = Selected.Acceleration == "Auto" ? (mtpActive ? "MTP on (Auto)" : "MTP off (Auto)") : "MTP " + Selected.Acceleration;
-        string ngramState = Selected.Ngram == "Off" ? "N-gram off" : "N-gram " + Selected.Ngram;
+        string mtpState = Selected.RuntimeId == Basalt.Runtime ? "MTP on (Basalt pack)" : Selected.Acceleration == "Auto" ? (mtpActive ? "MTP on (Auto)" : "MTP off (Auto)") : "MTP " + Selected.Acceleration;
+        string ngramState = Selected.RuntimeId == Basalt.Runtime ? "Basalt suffix drafting" : Selected.Ngram == "Off" ? "N-gram off" : "N-gram " + Selected.Ngram;
         accelerationSummary.Text = $"Acceleration: {mtpState} · {ngramState}";
         var effective = Arguments.EffectiveCache(Selected, info);
         bool unsupportedFlashNextKey = effective.TurboQuant
@@ -1180,9 +1551,21 @@ public sealed class MainForm : Form
             ? $"Learned PLE detected{(info.PleParameters > 0 ? $"; {info.PleParameters / 1e9:0.##}B table parameters" : "")}; independent of speculative n-gram/MTP. "
                 + (new EngineCapabilities(probe?.Help ?? "").HasFlag("--tensor-read-lazy")
                     ? "Lazy tensor reads requested; architecture placement still needs allocation verification."
-                    : "Table loading is controlled by this runtime; SSD/lazy placement is unverified.")
+                    : new EngineCapabilities(probe?.Help ?? "").HasFlag("--lazy-mode")
+                        ? "Upstream --lazy-mode auto reads tables over 4 GiB from disk on demand; smaller tables stay resident. Allocation still needs verification."
+                        : "Table loading is controlled by this runtime; SSD/lazy placement is unverified.")
             : "No learned PLE evidence detected; future metadata layouts may require an inspector update.";
         compatibility.Text = $"✓ GGUF v{info.Version} parsed\n• Architecture metadata: {info.Architecture}\n{pleEvidence}\n✓ {backend} runtime probe passed · {Selected.RuntimeId}\n{(info.HasTemplate || template.Text.Length > 0 ? "✓ Chat template detected" : "? Chat template support unknown")}\n{(info.Mtp == "Supported" || File.Exists(Selected.DraftModel) ? "✓" : "?")} MTP: {info.Mtp}{(File.Exists(Selected.DraftModel) ? " · external draft head selected" : "")}{(Selected.Legacy && Selected.KnownGood?.B("MtpEnabled") == true ? " · imported tested preset available" : "")}\n{(Selected.Ngram == "Off" ? "• N-gram disabled" : "• N-gram selected: " + Selected.Ngram)}\n{(turboCodec ? "✓ Native TurboQuant codecs present in runtime" : "• Native TurboQuant codecs not present in selected runtime")}\n{runtimeEvidence}\n{(runningCurrent ? "✓ Running model already allocated" : (e.OverBudget ? "!" : e.Approximate ? "?" : "✓") + " " + e.State + " (estimate)")}";
+        if (Selected.RuntimeId == Basalt.Runtime)
+        {
+            string? basaltProblem = Basalt.Problem(store.Value.BasaltRoot, Selected.BasaltPack, info);
+            compatibility.Text = basaltProblem == null
+                ? $"✓ GGUF architecture: {info.Architecture}\n✓ Basalt pack has vision and MTP sections\n• Basalt manages its own expert placement and memory\n{runtimeEvidence}"
+                : "! Basalt: " + basaltProblem;
+            compatibilitySummary.Text = basaltProblem ?? (runningCurrent ? "Basalt is running." : "Basalt pack is ready to start.");
+            placement.Text = "Basalt manages GPU and RAM expert placement.";
+        }
+        else
         compatibilitySummary.Text = unsupportedFlashNextKey
             ? "Action needed: Flash-Next TurboQuant keys are unsupported; use Q8 keys."
             : runningCurrent ? "The selected model is running; its memory is already allocated."
@@ -1207,7 +1590,8 @@ public sealed class MainForm : Form
         }
         store.Save();
         unsaved = false;
-        if (!safe)
+        bool poly = Selected.RuntimeId == PolyStrata.Runtime || Selected.RuntimeId == Basalt.Runtime;
+        if (!safe && !poly) // PolyStrata budgets its own RAM/VRAM; the llama.cpp estimate does not describe it
         {
             var estimate = MemoryEstimator.Calculate(info, Selected, hardware, backend);
             var admission = MemoryPolicies.Admission(Selected, estimate);
@@ -1231,20 +1615,41 @@ public sealed class MainForm : Form
         UpdateStatus();
         try
         {
-            if (store.Value.Lan && !Integration.FirewallMatches(engine.Executable(backend, Selected), store.Value.Port))
+            if (!poly && store.Value.Lan && !Integration.FirewallMatches(engine.Executable(backend, Selected), store.Value.Port))
             {
                 notice.Text = "Applying the LocalSubnet firewall rule for this engine. Windows may request administrator permission.";
                 await Integration.Firewall(engine.Executable(backend, Selected), store.Value.Port);
             }
+            bool qwenSync = !safe && File.Exists(store.Value.LegacyCommon) && File.Exists(store.Value.LegacySettings);
+            bool qwenChanged = qwenSync && store.Value.QwenSyncSignature != Integration.Fingerprint(store.Value, Selected);
+            DateTime? qwenWritten = null;
+            if (qwenSync)
+            {
+                // Qwen Code reads its settings when it opens, and a large model can take a minute to load: tell it the
+                // model now, from the profile's own model ID and context, so a window opened meanwhile lists the right
+                // one. The verified values replace these once the server answers; a failure here is retried there.
+                try
+                {
+                    await Integration.SyncQwen(store, Selected, engine.Executable(backend, Selected));
+                    qwenWritten = DateTime.Now;
+                }
+                catch (Exception) { }
+            }
             await runtime.Start(Selected, info, backend, engine, probe, safe);
-            string syncWarning = "";
-            if (!safe && File.Exists(store.Value.LegacyCommon) && File.Exists(store.Value.LegacySettings))
+            string syncWarning = "", desktopNote = "";
+            if (store.Value.ModelTailscale)
+                try { await ModelTailnet.Share(store.Value); store.Save(); }
+                catch (Exception ex) { syncWarning = "Server is running. Tailscale sharing needs repair: " + runtime.Redact(ex.Message); }
+            if (qwenSync)
             {
                 try
                 {
                     if (runtime.LiveModelId.Length == 0 || runtime.LiveContext is null)
                         throw new InvalidOperationException("The live model ID or effective context could not be verified through the server API.");
                     await Integration.SyncQwen(store, Selected, engine.Executable(backend, Selected), runtime.LiveModelId, runtime.LiveContext);
+                    qwenWritten ??= DateTime.Now;
+                    if (qwenChanged && Integration.DesktopOpenedBefore(store.Value.LegacyDesktop, qwenWritten.Value))
+                        desktopNote = $"Server live. Qwen Code Desktop was already open, so it still lists the previous model: close and reopen it to use {Selected.Name}.";
                 }
                 catch (Exception ex) { syncWarning = "Server is running. " + runtime.Redact(ex.Message) + " Retry Sync Qwen Code settings on the Network page."; }
             }
@@ -1253,6 +1658,8 @@ public sealed class MainForm : Form
             notice.Text = safe ? "Server live with temporary safe settings; closing the launcher keeps it running." : "Server live. Closing the launcher keeps this model running; reopening reconnects to it.";
             if (runtime.Error.Length > 0)
                 notice.Text = runtime.Error;
+            else if (desktopNote.Length > 0)
+                notice.Text = desktopNote;
             if (syncWarning.Length > 0)
                 notice.Text = syncWarning;
             RefreshEstimates();
@@ -1266,7 +1673,7 @@ public sealed class MainForm : Form
             : runtime.State) + (unsaved ? " · unsaved changes" : restartRequired ? " · restart required" : "");
         start.Enabled = !busy && !runtime.Active && !runtime.ExistingServer && info != null;
         restart.Enabled = !busy && runtime.Active && info != null;
-        stop.Enabled = runtime.Active;
+        stop.Enabled = runtime.Active || !busy && runtime.CanStopExisting;
         save.Enabled = !busy && unsaved;
         models.Enabled = !busy && !runtime.Active;
         foreach (var b in mutationButtons)
@@ -1310,7 +1717,7 @@ public sealed class MainForm : Form
             models.SelectedItem = existing;
             return;
         }
-        var p = new Profile { Path = path, Name = m.Name, MemorySafety = store.Value.DefaultMemorySafety, RuntimeId = m.Architecture.Equals("qwen4exp", StringComparison.OrdinalIgnoreCase) ? "TurboQuant / Flash-Next (Experimental)" : "Bundled" };
+        var p = new Profile { Path = path, Name = m.Name, MemorySafety = store.Value.DefaultMemorySafety, RuntimeId = engine.RequiresExperimentalRuntime(m) ? EngineManager.FlashNextRuntime : EngineManager.BundledRuntime };
         p.Alias = "local-" + p.Id[..12];
         p.Options["NativeContextLimit"] = m.NativeContext > 0 ? m.NativeContext : 262144;
         engine.EnsureCompatibleProfile(p, m);
@@ -1476,6 +1883,7 @@ public sealed class MainForm : Form
         e.Cancel = true;
         closing = true;
         timer.Stop();
+        ollamaTimer.Stop();                             // the Ollama API itself keeps running
         try
         {
             RememberWindowPlacement();
@@ -1484,7 +1892,10 @@ public sealed class MainForm : Form
             if (runtime.Active && runtime.State.StartsWith("Running", StringComparison.Ordinal))
                 runtime.Detach();
             else if (runtime.Active)
+            {
                 await runtime.Stop();
+                await CleanVisionCache(afterStop: true);
+            }
         }
         catch (Exception ex)
         {

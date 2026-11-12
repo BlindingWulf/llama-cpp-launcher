@@ -33,6 +33,9 @@ public sealed class Profile
     public string Ngram { get; set; } = "Off";
     public string DraftModel { get; set; } = "";
     public string RuntimeId { get; set; } = "Bundled";
+    // PolyStrata run config (strata-<model>.json written by its setup) used when RuntimeId is PolyStrata.
+    public string PolyStrataConfig { get; set; } = "";
+    public string BasaltPack { get; set; } = "";
     public bool TurboQuantEnabled { get; set; }
     public string TurboQuantPreset { get; set; } = "Quality-first";
     public string TurboQuantK { get; set; } = "Q8_0";
@@ -94,6 +97,18 @@ public sealed class Settings
     public StartupRecoveryState? StartupRecovery { get; set; }
     public DetachedServerState? DetachedServer { get; set; }
     public bool ShowTurboQuantControls { get; set; }
+    // Experimental alternative engine for the MoE architectures it implements; off until enabled in Advanced.
+    public bool PolyStrataEnabled { get; set; }
+    public string PolyStrataRoot { get; set; } = "";
+    public string BasaltRoot { get; set; } = "";
+    // Ollama-compatible API on its own port (Ollama.cs); off by default.
+    public bool OllamaEnabled { get; set; }
+    public bool OllamaTailscale { get; set; }
+    public bool ModelTailscale { get; set; }
+    public int ModelTailscalePort { get; set; }
+    public bool OllamaRequireKey { get; set; }
+    public string OllamaApiKey { get; set; } = "";
+    public bool OllamaDebugLog { get; set; }   // request details for troubleshooting, never message text
     public string LegacyCommon { get; set; } = "";
     public string LegacyDesktop { get; set; } = "";
     public string LegacySettings { get; set; } = "";
@@ -159,7 +174,7 @@ public sealed class ConfigStore
         }
         else if (import)
         {
-            string legacy = legacyPath ?? @"C:\Models\Qwen3.8-Local.json";
+            string legacy = legacyPath ?? @"C:\AI\Models\Qwen3.8-Local.json";
             if (File.Exists(legacy))
             {
                 // Discovery is a convenience for an older local Qwen installation,
@@ -215,7 +230,9 @@ public sealed class ConfigStore
                 profile.Acceleration = "Off";
             if (!new[] { "Off", "ngram-simple", "ngram-map-k", "ngram-map-k4v", "ngram-mod", "ngram-cache" }.Contains(profile.Ngram))
                 profile.Ngram = "Off";
-            if (!new[] { "Bundled", "TurboQuant / Flash-Next (Experimental)" }.Contains(profile.RuntimeId))
+            if (profile.RuntimeId == PolyStrata.LegacyRuntime)
+                profile.RuntimeId = PolyStrata.Runtime;
+            if (!new[] { "Bundled", "TurboQuant / Flash-Next (Experimental)", PolyStrata.Runtime, Basalt.Runtime }.Contains(profile.RuntimeId))
                 profile.RuntimeId = "Bundled";
             if (!new[] { "Quality-first", "Balanced", "Memory saver", "Custom" }.Contains(profile.TurboQuantPreset))
                 profile.TurboQuantPreset = "Quality-first";
@@ -227,6 +244,30 @@ public sealed class ConfigStore
         }
         v.SchemaVersion = 2;
         return v;
+    }
+    public string RemovedModelsPath => System.IO.Path.Combine(Root, "removed-models.json");
+    // Drops profiles whose GGUF was deleted, keeping them in removed-models.json so tuned settings can be
+    // restored. A path on a drive that is not mounted (an unplugged disk) is left alone, as is keepId (live).
+    public List<Profile> PruneMissingModels(string? keepId = null)
+    {
+        var missing = Value.Models.Where(p => p.Id != keepId && !string.IsNullOrWhiteSpace(p.Path)
+            && !File.Exists(p.Path) && System.IO.Path.GetPathRoot(p.Path) is string drive
+            && drive.Length > 0 && Directory.Exists(drive)).ToList();
+        if (missing.Count == 0)
+            return missing;
+        var archived = new List<Profile>();
+        if (File.Exists(RemovedModelsPath))
+            try { archived = JsonSerializer.Deserialize<List<Profile>>(File.ReadAllText(RemovedModelsPath), Json) ?? new(); }
+            catch { File.Move(RemovedModelsPath, RemovedModelsPath + ".invalid-" + DateTime.Now.ToString("yyyyMMddHHmmss")); }
+        archived.RemoveAll(a => missing.Any(m => m.Id == a.Id));
+        archived.AddRange(missing);
+        File.WriteAllText(RemovedModelsPath, JsonSerializer.Serialize(archived, Json));
+        foreach (var p in missing)
+            Value.Models.Remove(p);
+        if (!Value.Models.Any(p => p.Id == Value.ActiveId))
+            Value.ActiveId = Value.Models.FirstOrDefault()?.Id ?? "";
+        Save();
+        return missing;
     }
     public void Save()
     {

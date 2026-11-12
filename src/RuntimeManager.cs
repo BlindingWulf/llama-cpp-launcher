@@ -13,6 +13,8 @@ public sealed class RuntimeManager : IDisposable
     Process? process; IntPtr job; readonly ConfigStore store; readonly EngineManager? engine; bool stopping;
     readonly Queue<string> logs = new(); readonly Queue<string> events = new(); readonly object gate = new();
     StreamWriter? persistentLog;
+    CancellationTokenSource? tail; string outputFile = ""; long outputRead; System.Text.Decoder? outputDecoder;
+    readonly System.Text.StringBuilder outputLine = new(); readonly object outputGate = new();
     string firstActionableCause = "";
     public string State { get; private set; } = "Stopped";
     public string Error { get; private set; } = "";
@@ -37,6 +39,9 @@ public sealed class RuntimeManager : IDisposable
     }
     [DllImport("iphlpapi.dll", SetLastError = true)]
     static extern uint GetExtendedTcpTable(IntPtr table, ref int size, bool order, int family, int tableClass, uint reserved);
+    internal static bool LocalServerAddress(IPAddress address) => IPAddress.IsLoopback(address) || address.Equals(IPAddress.Any) || address.Equals(IPAddress.IPv6Any);
+    static bool LocalPortListening(int port) => IPGlobalProperties.GetIPGlobalProperties().GetActiveTcpListeners().Any(x => x.Port == port && LocalServerAddress(x.Address));
+
     static int? PortOwner(int port)
     {
         int size = 0;
@@ -48,15 +53,51 @@ public sealed class RuntimeManager : IDisposable
             if (GetExtendedTcpTable(table, ref size, false, 2, 3, 0) != 0) return null;
             uint count = (uint)Marshal.ReadInt32(table);
             int stride = Marshal.SizeOf<TcpOwnerRow>();
+            int? wildcardOwner = null;
             for (uint i = 0; i < count && 4L + (long)(i + 1) * stride <= size; i++)
             {
                 var row = Marshal.PtrToStructure<TcpOwnerRow>(IntPtr.Add(table, 4 + (int)i * stride));
                 int rowPort = (int)((row.LocalPort & 0xff) << 8 | (row.LocalPort >> 8 & 0xff));
-                if (rowPort == port) return (int)row.ProcessId;
+                if (rowPort != port) continue;
+                var address = new IPAddress(row.LocalAddress);
+                if (IPAddress.IsLoopback(address)) return (int)row.ProcessId;
+                if (address.Equals(IPAddress.Any)) wildcardOwner = (int)row.ProcessId;
             }
+            return wildcardOwner;
         }
         finally { Marshal.FreeHGlobal(table); }
+    }
+    static int? ParentOf(int pid)
+    {
+        try
+        {
+            using var query = new ManagementObjectSearcher($"SELECT ParentProcessId FROM Win32_Process WHERE ProcessId={pid}");
+            foreach (ManagementObject item in query.Get())
+                return Convert.ToInt32(item["ParentProcessId"]);
+        }
+        catch (Exception ex) when (ex is ManagementException or UnauthorizedAccessException or InvalidOperationException) { }
         return null;
+    }
+    // The process a reconnect will find on the port. llama-server listens itself; PolyStrata's venv python.exe is a
+    // stub that runs the real interpreter as its child, and that child owns the port. Only a direct child counts.
+    internal static int ServerProcessId(int launched, int? portOwner, int? ownerParent) =>
+        portOwner is int owner && owner != launched && ownerParent == launched ? owner : launched;
+    // The reconnect record: the process a reopened launcher will find on the port, with its start time so a reused PID
+    // never matches. It stays current while a reconnected server runs, so a launcher that is ended abruptly (a crash,
+    // Task Manager) leaves the next one able to reconnect and Stop instead of finding an unowned server.
+    void Remember(Process server, Profile profile)
+    {
+        store.Value.DetachedServer = new()
+        {
+            ProcessId = server.Id,
+            StartedUtcTicks = server.StartTime.ToUniversalTime().Ticks,
+            Port = store.Value.Port,
+            ProfileId = profile.Id,
+            ModelId = LiveModelId,
+            ModelPath = LiveModelPath,
+            EnginePath = server.MainModule?.FileName ?? ""
+        };
+        store.Save();
     }
     void ClearDetached()
     {
@@ -95,7 +136,13 @@ public sealed class RuntimeManager : IDisposable
     }
     bool TryAttach(Profile profile)
     {
-        if (LiveModelPath.Length == 0 || !SameModelPath(profile.Path, LiveModelPath)) return false;
+        // PolyStrata does not report a model path; its reconnect relies on the detached-server record below
+        // (process, start time, port, profile and model ID), never on the legacy process heuristics.
+        bool poly = profile.RuntimeId == PolyStrata.Runtime;
+        bool basalt = profile.RuntimeId == Basalt.Runtime;
+        if (basalt && LiveModelPath.Length > 0 && !SameModelPath(profile.BasaltPack, LiveModelPath)) return false;
+        if (basalt) LiveModelPath = profile.Path;
+        if (!poly && (LiveModelPath.Length == 0 || !SameModelPath(profile.Path, LiveModelPath))) return false;
         int? owner = PortOwner(store.Value.Port);
         if (owner == null || owner <= 0) return false;
         try
@@ -108,13 +155,14 @@ public sealed class RuntimeManager : IDisposable
                 && SameModelPath(detached.ModelPath, profile.Path)
                 && SameModelPath(detached.EnginePath, executable)
                 && Math.Abs(candidate.StartTime.ToUniversalTime().Ticks - detached.StartedUtcTicks) < TimeSpan.TicksPerSecond;
-            bool legacy = detached == null && IsLegacyLauncherProcess(candidate, profile, executable);
+            bool legacy = !poly && !basalt && detached == null && IsLegacyLauncherProcess(candidate, profile, executable);
             if (!marked && !legacy) { candidate.Dispose(); return false; }
             process = candidate;
             process.EnableRaisingEvents = true;
             process.Exited += (_, _) => { if (!stopping) { ClearDetached(); Error = "Server exited. Open Logs for details."; SetState("Crashed"); } };
-            store.Value.DetachedServer = null;
-            store.Save();
+            if (poly) // PolyStrata's /props has no model path; it serves the GGUF its run config names
+                LiveModelPath = profile.Path;
+            Remember(candidate, profile);
             ExistingServer = false;
             Error = "";
             Log("Reconnected to the running launcher server on port " + store.Value.Port + ".");
@@ -154,7 +202,7 @@ public sealed class RuntimeManager : IDisposable
             text = text.Replace(store.Value.ApiKey, "<redacted>");
         text = Regex.Replace(text, @"(?i)(Bearer\s+|api[-_ ]?key\s*[:=]\s*)\S+", "$1<redacted>");
         foreach (var p in store.Value.Models)
-            foreach (var path in new[] { p.Path, p.DraftModel, p.Options.S("Mmproj"), p.Options.S("ChatTemplate") })
+            foreach (var path in new[] { p.Path, p.BasaltPack, p.DraftModel, p.Options.S("Mmproj"), p.Options.S("ChatTemplate") })
                 if (path.Length > 0)
                     text = text.Replace(path, "<model file>", StringComparison.OrdinalIgnoreCase);
         text = text.Replace(Environment.GetFolderPath(Environment.SpecialFolder.UserProfile), "<user>", StringComparison.OrdinalIgnoreCase);
@@ -177,6 +225,56 @@ public sealed class RuntimeManager : IDisposable
                 firstActionableCause = safe.Trim();
         }
     }
+    // Reads what a file-output server (PolyStrata) wrote since the last read into the Logs view, a whole line at a time.
+    void DrainOutput()
+    {
+        lock (outputGate)
+        {
+            if (outputFile.Length == 0 || outputDecoder == null)
+                return;
+            try
+            {
+                using var file = new FileStream(outputFile, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete);
+                if (file.Length <= outputRead)
+                    return;
+                file.Seek(outputRead, SeekOrigin.Begin);
+                var bytes = new byte[Math.Min(file.Length - outputRead, 1 << 20)];
+                int n = file.Read(bytes, 0, bytes.Length);
+                outputRead += n;
+                var text = new char[outputDecoder.GetCharCount(bytes, 0, n)];
+                outputDecoder.GetChars(bytes, 0, n, text, 0);
+                foreach (char c in text)
+                {
+                    if (c != '\n') { outputLine.Append(c); continue; }
+                    Log(outputLine.ToString().TrimEnd('\r'));
+                    outputLine.Clear();
+                }
+            }
+            catch (IOException) { }
+            catch (UnauthorizedAccessException) { }
+        }
+    }
+    async Task TailOutput(CancellationToken stop)
+    {
+        while (!stop.IsCancellationRequested)
+        {
+            DrainOutput();
+            try { await Task.Delay(250, stop); }
+            catch (OperationCanceledException) { }
+        }
+    }
+    // Stops reading the output file; the server goes on writing to it.
+    void StopTail()
+    {
+        tail?.Cancel();
+        tail?.Dispose();
+        tail = null;
+        lock (outputGate)
+        {
+            outputFile = "";
+            outputDecoder = null;
+        }
+    }
     public string LogText
     {
         get
@@ -184,6 +282,13 @@ public sealed class RuntimeManager : IDisposable
             lock (gate)
                 return string.Join(Environment.NewLine, logs);
         }
+    }
+    // Output of launcher-driven tools (PolyStrata update/rollback) shown in the same Logs view, prefixed by source.
+    public void AppendExternalLog(string source, string text)
+    {
+        foreach (var line in (text ?? "").Split('\n'))
+            if (line.Trim().Length > 0)
+                Log($"[{source}] {line.TrimEnd()}");
     }
     void ClearLive()
     {
@@ -225,7 +330,7 @@ public sealed class RuntimeManager : IDisposable
         if (Active)
             return true;
         ClearLive();
-        if (!IPGlobalProperties.GetIPGlobalProperties().GetActiveTcpListeners().Any(x => x.Port == store.Value.Port))
+        if (!LocalPortListening(store.Value.Port))
         {
             ClearDetached();
             if (wasExisting)
@@ -245,6 +350,13 @@ public sealed class RuntimeManager : IDisposable
             {
                 Error = "A server is listening on this port, but its API key differs from the launcher key.";
                 SetState("API key mismatch");
+                return true;
+            }
+            // llama-server always serves /health (503 while loading), so a 404 means another program owns the port.
+            if (health.StatusCode == HttpStatusCode.NotFound)
+            {
+                Error = $"Another program is using port {store.Value.Port} (it has no llama-server /health endpoint). Stop that program or choose a different port.";
+                SetState("Different server on port");
                 return true;
             }
             if (!health.IsSuccessStatusCode)
@@ -267,18 +379,21 @@ public sealed class RuntimeManager : IDisposable
                 return true;
             }
             using var data = JsonDocument.Parse(await response.Content.ReadAsStringAsync());
-            LiveModelId = data.RootElement.GetProperty("data").EnumerateArray()
+            // llama-server lists one ID; PolyStrata lists its own name first and then each alias under its own ID.
+            var liveIds = data.RootElement.GetProperty("data").EnumerateArray()
                 .Select(x => x.TryGetProperty("id", out var id) ? id.GetString() : null)
-                .FirstOrDefault(x => !string.IsNullOrWhiteSpace(x)) ?? "";
+                .Where(x => !string.IsNullOrWhiteSpace(x)).Select(x => x!).ToList();
+            LiveModelId = liveIds.FirstOrDefault() ?? "";
             await ReadProps(http);
-            LiveProfile = profiles.FirstOrDefault(p => p.Alias == LiveModelId
-                && (LiveModelPath.Length == 0 || SameModelPath(p.Path, LiveModelPath)));
+            LiveProfile = profiles.FirstOrDefault(p => liveIds.Contains(p.Alias)
+                && (LiveModelPath.Length == 0 || SameModelPath(p.RuntimeId == Basalt.Runtime ? p.BasaltPack : p.Path, LiveModelPath)));
             if (LiveProfile != null)
             {
+                LiveModelId = LiveProfile.Alias;
                 if (TryAttach(LiveProfile)) return true;
                 Error = $"{LiveProfile.Name} is already running on this port"
                     + (LiveContext is int ctx ? $" with {ctx:N0} context" : " (live context unavailable)")
-                    + ". This launcher will not start a duplicate or stop the external process.";
+                    + ". This launcher did not start it, so it will not start a duplicate; Stop / Unload can end it after you confirm.";
                 SetState("Existing server running");
                 return true;
             }
@@ -300,7 +415,7 @@ public sealed class RuntimeManager : IDisposable
             throw new InvalidOperationException("Stop the current server first.");
         ExistingServer = false;
         ClearLive();
-        if (IPGlobalProperties.GetIPGlobalProperties().GetActiveTcpListeners().Any(x => x.Port == store.Value.Port))
+        if (LocalPortListening(store.Value.Port))
         {
             await ReconcileExisting(store.Value.Models);
             throw new InvalidOperationException(Error.Length > 0 ? Error : "This port is already in use. The launcher will not stop or adopt another application's server.");
@@ -319,7 +434,28 @@ public sealed class RuntimeManager : IDisposable
             launch.Options["CacheK"] = "Q8_0";
             launch.Options["CacheV"] = "Q8_0";
         }
-        var args = Arguments.Build(launch, store.Value, m, backend, probe.Help);
+        bool poly = launch.RuntimeId == PolyStrata.Runtime;
+        bool basalt = launch.RuntimeId == Basalt.Runtime;
+        bool external = poly || basalt;
+        string polyNote = "";
+        if (basalt && Basalt.Problem(store.Value.BasaltRoot, launch.BasaltPack, m) is string basaltProblem)
+            throw new InvalidOperationException(basaltProblem);
+        if (poly)
+        {
+            if (!store.Value.PolyStrataEnabled)
+                throw new InvalidOperationException("PolyStrata is turned off. Enable it under Advanced, or choose another runtime for this model.");
+            if (PolyStrata.InstallProblem(store.Value.PolyStrataRoot) is string problem)
+                throw new InvalidOperationException(problem);
+            if (!PolyStrata.Supports(m))
+                throw new InvalidOperationException($"PolyStrata does not run the {m.Architecture} architecture. Use the Bundled llama.cpp runtime for this model.");
+            if (!File.Exists(launch.PolyStrataConfig))
+                throw new InvalidOperationException("No PolyStrata run config is selected for this model. Run PolyStrata's setup for it, then choose the runtime again.");
+            PolyStrata.EnsureAlias(launch.PolyStrataConfig, p.Alias);
+            polyNote = PolyStrata.ApplyLaunchSettings(launch.PolyStrataConfig, launch.Options.I("ContextSize"),
+                launch.Options.S("CacheK", "Q8_0"), launch.Options.S("CacheV", "Q8_0"),
+                launch.Options.I("PolyParallelSlots", PolyStrata.ReadParallel(launch.PolyStrataConfig)));
+        }
+        var args = poly ? PolyStrata.Arguments(store.Value, launch) : basalt ? Basalt.Arguments(store.Value, launch) : Arguments.Build(launch, store.Value, m, backend, probe.Help);
         LaunchSummary = Arguments.Sanitize(args, store.Value, p);
         string logFolder = Path.Combine(store.Root, "logs");
         Directory.CreateDirectory(logFolder);
@@ -328,9 +464,17 @@ public sealed class RuntimeManager : IDisposable
         persistentLog = new StreamWriter(new FileStream(logFile, FileMode.CreateNew, FileAccess.Write, FileShare.Read)) { AutoFlush = true };
         firstActionableCause = "";
         Log("Starting engine. " + LaunchSummary);
-        string executable = engine.Executable(backend, launch);
-        var start = new ProcessStartInfo(executable) { UseShellExecute = false, CreateNoWindow = true, RedirectStandardOutput = true, RedirectStandardError = true, WorkingDirectory = Path.GetDirectoryName(executable)! };
-        if (m.Architecture.Equals("qwen4exp", StringComparison.OrdinalIgnoreCase) && Arguments.MtpActive(launch, m))
+        if (poly)
+            Log($"PolyStrata run config: max context {launch.Options.I("ContextSize")}, KV {PolyStrata.KvFor(launch.Options.S("CacheK", "Q8_0"), launch.Options.S("CacheV", "Q8_0")).Kv}. {polyNote}");
+        string executable = poly ? PolyStrata.Python(store.Value.PolyStrataRoot) : basalt ? Basalt.Python(store.Value.BasaltRoot) : engine.Executable(backend, launch);
+        var start = new ProcessStartInfo(executable) { UseShellExecute = false, CreateNoWindow = true, RedirectStandardOutput = true, RedirectStandardError = true, WorkingDirectory = poly ? store.Value.PolyStrataRoot : basalt ? store.Value.BasaltRoot : Path.GetDirectoryName(executable)! };
+        if (external)
+        {
+            start.Environment["PYTHONUNBUFFERED"] = "1";
+            start.Environment["PYTHONIOENCODING"] = "utf-8"; // its output file is read back as UTF-8
+        }
+        if (basalt) start.Environment["PATH"] = Path.Combine(store.Value.BasaltRoot, "bin") + Path.PathSeparator + start.Environment["PATH"];
+        else if (m.Architecture.Equals("qwen4exp", StringComparison.OrdinalIgnoreCase) && Arguments.MtpActive(launch, m))
             start.Environment["LLAMA_ATTN_ROT_DISABLE"] = "1";
         // The experimental runtime otherwise auto-upgrades Turbo4 keys to Q8 on
         // high-GQA models. Profiles must launch the exact cache types displayed
@@ -339,14 +483,18 @@ public sealed class RuntimeManager : IDisposable
             start.Environment["TURBO_AUTO_ASYMMETRIC"] = "0";
         foreach (var arg in args)
             start.ArgumentList.Add(arg);
-        process = new()
+        EventHandler exited = (sender, _) => { if (!stopping) { DrainOutput(); Error = firstActionableCause.Length > 0 ? firstActionableCause : "Server exited with code " + ((Process)sender!).ExitCode + ". Open Logs for details."; Log(Error); SetState("Crashed"); } };
+        if (!external)
         {
-            StartInfo = start,
-            EnableRaisingEvents = true
-        };
-        process.OutputDataReceived += (_, e) => Log(e.Data);
-        process.ErrorDataReceived += (_, e) => Log(e.Data);
-        process.Exited += (_, _) => { if (!stopping) { Error = firstActionableCause.Length > 0 ? firstActionableCause : "Server exited with code " + process.ExitCode + ". Open Logs for details."; Log(Error); SetState("Crashed"); } };
+            process = new()
+            {
+                StartInfo = start,
+                EnableRaisingEvents = true
+            };
+            process.OutputDataReceived += (_, e) => Log(e.Data);
+            process.ErrorDataReceived += (_, e) => Log(e.Data);
+            process.Exited += exited;
+        }
         store.Value.StartupFailed = true;
         store.Value.StartupRecovery = new()
         {
@@ -377,18 +525,36 @@ public sealed class RuntimeManager : IDisposable
                     throw new System.ComponentModel.Win32Exception();
             }
             finally { Marshal.FreeHGlobal(mem); }
-            process.Start();
-            ApplyWorkingSetLimit(launch, m, false);
-            if (!AssignProcessToJobObject(job, process.Handle))
+            if (external)
             {
-                process.Kill(true);
-                throw new System.ComponentModel.Win32Exception();
+                // PolyStrata keeps its own RAM budget in its engine child process. Its output goes to a file, which
+                // stays writable after this launcher closes with the server running; the Logs view tails it.
+                outputFile = Path.ChangeExtension(logFile, null) + "-output.log";
+                outputRead = 0;
+                outputDecoder = System.Text.Encoding.UTF8.GetDecoder();
+                outputLine.Clear();
+                process = FileOutputProcess.Start(start, outputFile, job);
+                process.Exited += exited;
+                process.EnableRaisingEvents = true;
+                tail = new CancellationTokenSource();
+                _ = TailOutput(tail.Token);
             }
-            process.BeginOutputReadLine();
-            process.BeginErrorReadLine();
+            else
+            {
+                process!.Start();
+                ApplyWorkingSetLimit(launch, m, false);
+                if (!AssignProcessToJobObject(job, process.Handle))
+                {
+                    process.Kill(true);
+                    throw new System.ComponentModel.Win32Exception();
+                }
+                process.BeginOutputReadLine();
+                process.BeginErrorReadLine();
+            }
             using var http = new HttpClient { Timeout = TimeSpan.FromSeconds(2) };
             http.DefaultRequestHeaders.Authorization = new AuthenticationHeaderValue("Bearer", store.Value.ApiKey);
-            for (int i = 0; i < 300; i++)
+            // PolyStrata maps a large MoE file and fills its expert cache before it answers; allow ten minutes.
+            for (int i = 0, limitSeconds = external ? 600 : 300; i < limitSeconds; i++)
             {
                 if (stopping)
                     return;
@@ -406,8 +572,22 @@ public sealed class RuntimeManager : IDisposable
                             .Select(x => x.GetProperty("id").GetString()).ToArray();
                         if (ids.Contains(p.Alias))
                         {
+                            if (basalt)
+                            {
+                                var entry = data.RootElement.GetProperty("data").EnumerateArray()
+                                    .First(x => x.GetProperty("id").GetString() == p.Alias);
+                                if (!Basalt.ModelLoaded(entry))
+                                { await Task.Delay(1000); continue; }
+                            }
                             LiveModelId = p.Alias;
                             await ReadProps(http);
+                            if (basalt && (LiveModelPath.Length == 0 || LiveContext is null))
+                            { await Task.Delay(1000); continue; }
+                            if (basalt && LiveModelPath.Length > 0 && !SameModelPath(p.BasaltPack, LiveModelPath))
+                                throw new InvalidOperationException("Basalt reported a different model pack than the selected one.");
+                            if (basalt) LiveModelPath = p.Path;
+                            if (poly && LiveModelPath.Length == 0) // PolyStrata's /props has no model path
+                                LiveModelPath = p.Path;
                             if (LiveModelPath.Length > 0 && !SameModelPath(p.Path, LiveModelPath))
                                 throw new InvalidOperationException("The responding server reports the expected alias but a different model path. Another server may have taken the port.");
                             LiveProfile = p;
@@ -415,14 +595,16 @@ public sealed class RuntimeManager : IDisposable
                             // quota while creating mmap-backed tensors. Reassert the hard
                             // ceiling after readiness, which is the quota that governs
                             // prompt processing and learned-PLE page faults.
-                            ApplyWorkingSetLimit(launch, m, true);
+                            if (!external)
+                                ApplyWorkingSetLimit(launch, m, true);
                             store.Value.StartupFailed = false;
                             store.Value.StartupRecovery = null;
                             store.Save();
                             Error = LiveContext is int actual && actual != launch.Options.I("ContextSize")
                                 ? $"Server is running with {actual:N0} effective context; the selected value is {launch.Options.I("ContextSize"):N0}."
-                                : "";
-                            SetState(Error.Length > 0 ? "Running (context differs)" : "Running");
+                                : polyNote;
+                            bool contextDiffers = LiveContext is int live && live != launch.Options.I("ContextSize");
+                            SetState(contextDiffers ? "Running (context differs)" : "Running");
                             return;
                         }
                         if (ids.Length > 0)
@@ -433,10 +615,11 @@ public sealed class RuntimeManager : IDisposable
                 catch (TaskCanceledException) { }
                 await Task.Delay(1000);
             }
-            throw new TimeoutException("Model did not become ready within five minutes.");
+            throw new TimeoutException(external ? "The selected engine did not become ready within ten minutes." : "Model did not become ready within five minutes.");
         }
         catch (Exception ex)
         {
+            DrainOutput();
             Error = firstActionableCause.Length > 0 ? firstActionableCause : Redact(ex.Message);
             if (store.Value.StartupRecovery?.ProfileId == p.Id)
             {
@@ -473,6 +656,7 @@ public sealed class RuntimeManager : IDisposable
         }
         process?.Dispose();
         process = null;
+        StopTail();
         ClearDetached();
         ExistingServer = false;
         ClearLive();
@@ -485,23 +669,47 @@ public sealed class RuntimeManager : IDisposable
         }
         SetState("Stopped");
     }
+    // A server for one of this launcher's models that it did not start or cannot reconnect to: one started by a script or
+    // another tool, or left by a launcher that lost its record. Only the model's own engine process is ever stopped.
+    public bool CanStopExisting => !Active && ExistingServer && LiveProfile != null && State == "Existing server running";
+    public async Task StopExisting()
+    {
+        if (!CanStopExisting || PortOwner(store.Value.Port) is not int owner || owner <= 0)
+            throw new InvalidOperationException("No server for a registered model is running on port " + store.Value.Port + ".");
+        string name = LiveProfile!.Name;
+        using var server = Process.GetProcessById(owner);
+        string executable;
+        try { executable = Path.GetFileNameWithoutExtension(server.MainModule?.FileName ?? ""); }
+        catch (System.ComponentModel.Win32Exception)
+        { throw new InvalidOperationException($"The server on port {store.Value.Port} runs with higher privileges than the launcher. Stop it from an administrator window."); }
+        // llama-server listens itself; PolyStrata's port belongs to its Python interpreter, whose tree holds strata.exe.
+        if (!new[] { "llama-server", "python", "pythonw" }.Contains(executable, StringComparer.OrdinalIgnoreCase))
+            throw new InvalidOperationException($"Port {store.Value.Port} belongs to {executable}.exe, not a llama.cpp or PolyStrata server; the launcher will not stop it.");
+        SetState("Stopping");
+        Log($"Stopping the {name} server that this launcher did not start (process {owner}, {executable}.exe).");
+        server.Kill(true);
+        using (var wait = new CancellationTokenSource(TimeSpan.FromSeconds(30)))
+            await server.WaitForExitAsync(wait.Token);
+        // A PolyStrata venv stub exits once its interpreter has; the port is free only after that.
+        for (int i = 0; i < 30 && LocalPortListening(store.Value.Port); i++)
+            await Task.Delay(1000);
+        ClearDetached();
+        ExistingServer = false;
+        ClearLive();
+        Error = "";
+        SetState("Stopped");
+    }
     public void Detach()
     {
+        DrainOutput();
         if (Active)
         {
             if (LiveProfile == null || LiveModelPath.Length == 0)
                 throw new InvalidOperationException("The running model identity could not be saved for reconnection.");
-            store.Value.DetachedServer = new()
-            {
-                ProcessId = process!.Id,
-                StartedUtcTicks = process.StartTime.ToUniversalTime().Ticks,
-                Port = store.Value.Port,
-                ProfileId = LiveProfile.Id,
-                ModelId = LiveModelId,
-                ModelPath = LiveModelPath,
-                EnginePath = process.MainModule?.FileName ?? ""
-            };
-            store.Save();
+            int? owner = PortOwner(store.Value.Port);
+            int serverId = ServerProcessId(process!.Id, owner, owner is int o && o != process.Id ? ParentOf(o) : null);
+            using var child = serverId != process.Id ? Process.GetProcessById(serverId) : null;
+            Remember(child ?? process, LiveProfile);
         }
         if (Active && job != IntPtr.Zero)
         {
@@ -522,6 +730,7 @@ public sealed class RuntimeManager : IDisposable
             Log("Launcher is closing; server continues on port " + store.Value.Port + ".");
         }
         stopping = true;
+        StopTail();
         persistentLog?.Dispose();
         persistentLog = null;
         if (job != IntPtr.Zero)
@@ -581,6 +790,7 @@ public sealed class RuntimeManager : IDisposable
     public void Dispose()
     {
         stopping = true;
+        StopTail();
         if (job != IntPtr.Zero)
         {
             CloseHandle(job);

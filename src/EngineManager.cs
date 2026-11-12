@@ -61,9 +61,41 @@ public sealed class EngineManager
         }
         return Root;
     }
+    readonly Dictionary<string, bool> architectureSupport = new(StringComparer.OrdinalIgnoreCase);
+    // llama.dll embeds its architecture-name table as NUL-terminated strings, so an exact byte
+    // match is a load-free check that this build implements an architecture.
+    public bool BundledSupportsArchitecture(string architecture)
+    {
+        if (string.IsNullOrWhiteSpace(architecture))
+            return false;
+        string key = Root + "|" + architecture;
+        if (architectureSupport.TryGetValue(key, out bool known))
+            return known;
+        bool found = false;
+        foreach (string backend in new[] { "cuda", "cpu", "vulkan", "" })
+        {
+            string dll = Path.Combine(Root, backend, "llama.dll");
+            if (!File.Exists(dll))
+                continue;
+            byte[] needle = System.Text.Encoding.ASCII.GetBytes("\0" + architecture + "\0");
+            found = File.ReadAllBytes(dll).AsSpan().IndexOf(needle) >= 0;
+            break;
+        }
+        return architectureSupport[key] = found;
+    }
+    // Only the measured Flash-Next Q4 layout, or an architecture the bundled engine lacks, is pinned
+    // to the experimental runtime. Other qwen4exp models (e.g. a new Qwen 4 release) follow upstream,
+    // which the Updates button keeps current; the pinned fork is never upgraded.
+    public bool RequiresExperimentalRuntime(ModelInfo model) =>
+        model.Architecture.Equals("qwen4exp", StringComparison.OrdinalIgnoreCase)
+        && (model.UsesValidatedFlashNextPreset || !BundledSupportsArchitecture(model.Architecture));
     public bool EnsureCompatibleProfile(Profile profile, ModelInfo model)
     {
-        if (!model.Architecture.Equals("qwen4exp", StringComparison.OrdinalIgnoreCase))
+        // PolyStrata has its own architecture support and must never be redirected
+        // based on the capabilities of the bundled llama.cpp engine.
+        if (profile.RuntimeId == PolyStrata.Runtime || profile.RuntimeId == Basalt.Runtime)
+            return false;
+        if (!RequiresExperimentalRuntime(model))
             return false;
         bool changed = false;
         if (profile.RuntimeId != FlashNextRuntime)
