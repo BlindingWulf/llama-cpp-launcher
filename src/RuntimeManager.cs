@@ -322,6 +322,18 @@ public sealed class RuntimeManager : IDisposable
         catch (TaskCanceledException) { }
         catch (JsonException) { }
     }
+    // The profile a server already on the port runs. The model file it reports (llama-server's GGUF, Basalt's pack) is the
+    // identity: a server started by a script or another tool under a different name, or the same name in other case, is
+    // still that profile's model and can be stopped from here. Model IDs compare without case; with no reported file
+    // (PolyStrata) the ID alone decides. A reported file that belongs to no profile matches nothing.
+    internal static Profile? MatchLiveProfile(IReadOnlyList<Profile> profiles, IReadOnlyList<string> liveIds, string liveModelPath)
+    {
+        bool aliasMatches(Profile p) => liveIds.Contains(p.Alias, StringComparer.OrdinalIgnoreCase);
+        if (liveModelPath.Length == 0)
+            return profiles.FirstOrDefault(aliasMatches);
+        var sameFile = profiles.Where(p => SameModelPath(p.RuntimeId == Basalt.Runtime ? p.BasaltPack : p.Path, liveModelPath)).ToList();
+        return sameFile.FirstOrDefault(aliasMatches) ?? sameFile.FirstOrDefault();
+    }
     public Task<bool> ReconcileExisting(Profile profile) => ReconcileExisting(new[] { profile });
     public async Task<bool> ReconcileExisting(IReadOnlyList<Profile> profiles)
     {
@@ -385,8 +397,7 @@ public sealed class RuntimeManager : IDisposable
                 .Where(x => !string.IsNullOrWhiteSpace(x)).Select(x => x!).ToList();
             LiveModelId = liveIds.FirstOrDefault() ?? "";
             await ReadProps(http);
-            LiveProfile = profiles.FirstOrDefault(p => liveIds.Contains(p.Alias)
-                && (LiveModelPath.Length == 0 || SameModelPath(p.RuntimeId == Basalt.Runtime ? p.BasaltPack : p.Path, LiveModelPath)));
+            LiveProfile = MatchLiveProfile(profiles, liveIds, LiveModelPath);
             if (LiveProfile != null)
             {
                 LiveModelId = LiveProfile.Alias;
@@ -448,14 +459,17 @@ public sealed class RuntimeManager : IDisposable
                 throw new InvalidOperationException(problem);
             if (!PolyStrata.Supports(m))
                 throw new InvalidOperationException($"PolyStrata does not run the {m.Architecture} architecture. Use the Bundled llama.cpp runtime for this model.");
-            if (!File.Exists(launch.PolyStrataConfig))
-                throw new InvalidOperationException("No PolyStrata run config is selected for this model. Run PolyStrata's setup for it, then choose the runtime again.");
+            // The saved config must still load this model: one made for another model would start that model, or
+            // fail once its files are removed. A config that setup has written for this model since is taken instead.
+            if (PolyStrata.LaunchConfig(store.Value.PolyStrataRoot, launch.PolyStrataConfig, launch.Path) is not string config)
+                throw new InvalidOperationException(PolyStrata.NoConfigProblem(launch.Path) + ", then press Start again.");
+            launch.PolyStrataConfig = p.PolyStrataConfig = config;
             PolyStrata.EnsureAlias(launch.PolyStrataConfig, p.Alias);
             polyNote = PolyStrata.ApplyLaunchSettings(launch.PolyStrataConfig, launch.Options.I("ContextSize"),
                 launch.Options.S("CacheK", "Q8_0"), launch.Options.S("CacheV", "Q8_0"),
                 launch.Options.I("PolyParallelSlots", PolyStrata.ReadParallel(launch.PolyStrataConfig)));
         }
-        var args = poly ? PolyStrata.Arguments(store.Value, launch) : basalt ? Basalt.Arguments(store.Value, launch) : Arguments.Build(launch, store.Value, m, backend, probe.Help);
+        var args = poly ? PolyStrata.Arguments(store.Value, launch) : basalt ? Basalt.Arguments(store.Value, launch, m, Hardware.TotalRamGiB()) : Arguments.Build(launch, store.Value, m, backend, probe.Help);
         LaunchSummary = Arguments.Sanitize(args, store.Value, p);
         string logFolder = Path.Combine(store.Root, "logs");
         Directory.CreateDirectory(logFolder);
@@ -577,6 +591,8 @@ public sealed class RuntimeManager : IDisposable
                                 var entry = data.RootElement.GetProperty("data").EnumerateArray()
                                     .First(x => x.GetProperty("id").GetString() == p.Alias);
                                 if (!Basalt.ModelLoaded(entry))
+                                { await Task.Delay(1000); continue; }
+                                if (!await Basalt.EngineAnswers(store.Value.Port, store.Value.ApiKey, p.Alias))
                                 { await Task.Delay(1000); continue; }
                             }
                             LiveModelId = p.Alias;

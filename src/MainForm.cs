@@ -1,90 +1,140 @@
 using System.Diagnostics;
 using System.Text.Json;
+using System.Text.RegularExpressions;
 using Microsoft.Win32;
 
 namespace LlamaLauncher;
 public sealed class MainForm : Form
 {
+    public const string TailscaleDownloadUrl = "https://tailscale.com/download/windows";
+    public const string HuggingFaceGgufUrl = "https://huggingface.co/models?library=gguf&sort=trending";
     readonly ConfigStore store; readonly EngineManager engine; readonly RuntimeManager runtime;
     readonly bool testMode;
     protected override bool ShowWithoutActivation => testMode;
     Hardware hardware = new(); ModelInfo? info; Probe? probe; string backend = "Detecting…"; bool loading = true, busy, closing, unsaved, restartRequired;
-    readonly ThemedComboBox models = new(), theme = new(), acceleration = new(), cacheK = new(), cacheV = new(), gpu = new(), backendChoice = new(), runtimeChoice = new(), effort = new(), ngram = new(), memorySafety = new(), customAction = new(), defaultMemorySafety = new(), turboPreset = new(), turboK = new(), turboV = new();
+    readonly ThemedComboBox models = new(), theme = new(), acceleration = new(), cacheK = new(), cacheV = new(), gpu = new(), backendChoice = new(), runtimeChoice = new(), effort = new(), ngram = new(), memorySafety = new(), customAction = new(), defaultMemorySafety = new(), turboPreset = new(), turboK = new(), turboV = new(), defaultEngine = new();
     readonly ThemedNumericUpDown llamaParallel = new(), polyParallel = new(), context = new(), threads = new(), batch = new(), ubatch = new(), draft = new(), draftPMin = new(), temperature = new(), cpuMoeLayers = new(), workingSetLimit = new(), port = new(), customVramReserve = new(), customRamReserve = new();
-    readonly CheckBox ramKv = new() { Text = "llama.cpp: context cache in RAM", AutoSize = true };
-    readonly CheckBox thinking = new() { Text = "Thinking enabled", AutoSize = true }, flash = new() { Text = "Flash Attention", AutoSize = true }, cpuMoe = new() { Text = "Use hybrid MoE placement", AutoSize = true }, moeCache = new() { Text = "Dynamic GPU expert cache", AutoSize = true }, draftSampling = new() { Text = "Probabilistic draft verification", AutoSize = true }, turboEnabled = new() { Text = "Use TurboQuant for this model", AutoSize = true }, showTurbo = new() { Text = "Show TurboQuant controls (Experimental)", AutoSize = true }, lan = new() { Text = "Allow connections from the local network", AutoSize = true }, autoCheck = new() { Text = "Check engine releases when opening About", AutoSize = true };
+    readonly CheckBox ramKv = new ToggleSwitch { Text = "Keep the context cache in system RAM" };
+    readonly CheckBox thinking = new ToggleSwitch { Text = "Thinking" }, flash = new ToggleSwitch { Text = "Flash Attention" }, cpuMoe = new ToggleSwitch { Text = "Use hybrid MoE placement" }, moeCache = new ToggleSwitch { Text = "Dynamic GPU expert cache" }, draftSampling = new ToggleSwitch { Text = "Probabilistic draft verification" }, turboEnabled = new ToggleSwitch { Text = "Use TurboQuant for this model" }, showTurbo = new ToggleSwitch { Text = "Show TurboQuant controls on the Model page" }, lan = new ToggleSwitch { Text = "Allow devices on my local network to connect" }, autoCheck = new ToggleSwitch { Text = "Check for engine updates when I open this page" };
     readonly TextBox custom = new(), projector = new(), template = new(), draftModel = new(), key = new() { UseSystemPasswordChar = true }, modelFolder = new();
     // Experimental PolyStrata engine switch (PolyStrata.cs); off by default.
-    readonly CheckBox showPoly = new() { Text = "Enable PolyStrata engine", AutoSize = true };
-    readonly TextBox polyRoot = new() { Width = 360 }, basaltRoot = new() { Width = 360 }, basaltPack = new() { Width = 360 };
-    readonly ThemedComboBox engineQuick = new();   // footer llama.cpp / PolyStrata switch for PolyStrata-capable models
-    readonly Label polyVersion = new() { AutoSize = true, Text = "PolyStrata version: not checked" };
+    readonly CheckBox showPoly = new ToggleSwitch { Text = "Enable PolyStrata" };
+    readonly TextBox polyRoot = new(), basaltRoot = new(), basaltPack = new();
+    readonly Label polyVersion = new() { AutoSize = true, Text = "PolyStrata version: not checked", UseMnemonic = false, Margin = new Padding(0, 8, 10, 0) };
+    readonly Label basaltVersion = new() { AutoSize = true, Text = "Basalt version: not checked", UseMnemonic = false, Margin = new Padding(0, 8, 10, 0) };
+    Button getBasalt = null!, getPoly = null!, basaltDownload = null!;
+    Basalt.Release? basaltRelease;
     // Ollama-compatible API on its own port (Ollama.cs); the footer switch and the Network page share one setting.
-    readonly CheckBox ollama = new() { Text = $"Ollama API on port {Ollama.Port} (starts at sign-in while on)", AutoSize = true }, ollamaQuick = new() { Text = "Ollama API", AutoSize = true, Margin = new Padding(3, 8, 10, 0) }, ollamaTailnet = new() { Text = "Share it on my Tailscale network", AutoSize = true }, ollamaRequireKey = new() { Text = "Require an API key (for apps that can send one)", AutoSize = true }, ollamaDebug = new() { Text = "Debug log (only while troubleshooting; never chat text)", AutoSize = true };
+    readonly CheckBox ollama = new ToggleSwitch { Text = $"Ollama-compatible API on port {Ollama.Port}" }, ollamaQuick = new ToggleSwitch { Text = "Ollama API", Margin = new Padding(0, 6, 0, 0) }, ollamaTailnet = new ToggleSwitch { Text = "Share it on my Tailscale network" }, ollamaRequireKey = new ToggleSwitch { Text = "Require an API key (for apps that can send one)" }, ollamaDebug = new ToggleSwitch { Text = "Debug log (troubleshooting only; never logs chat text)" };
     readonly TextBox ollamaKey = new() { UseSystemPasswordChar = true, ReadOnly = true };
     readonly Label ollamaStatus = Label("Ollama API: off");
     readonly System.Windows.Forms.Timer ollamaTimer = new() { Interval = 5000 };
     bool ollamaSyncing, ollamaRefreshing; Ollama.Tailnet? tailnet; DateTime ollamaRestarted;
     readonly CompactTrackBar contextSlider = new(), cacheKSlider = new(), cacheVSlider = new();
-    readonly Label hardwareText = Label("Detecting hardware…"), modelTitle = Label("Add a GGUF to begin", 11.5f), modelDetails = Secondary(""), memory = Label(""), compatibility = Secondary(""), compatibilitySummary = Secondary(""), placement = Secondary("CPU placement: Unknown"), accelerationSummary = Secondary("Acceleration: Detecting…"), effectiveCache = Secondary("Effective cache: ordinary K/V settings"), runtimeSummary = Secondary("Runtime: Bundled"), status = Label("Stopped"), network = Label(""), version = Label("Checking bundled engine…"), updateStatus = Label(""), notice = Secondary(""), contextHint = Secondary("");
-    readonly TextBox logs = new() { Multiline = true, ReadOnly = true, ScrollBars = ScrollBars.Both, WordWrap = false, Dock = DockStyle.Fill };
-    readonly ThemedTabControl tabs = new() { Dock = DockStyle.Fill }; readonly ToolTip tips = new() { AutoPopDelay = 12000, InitialDelay = 350, ReshowDelay = 100, OwnerDraw = true };
+    readonly Label hardwareText = Label("Detecting hardware…"), modelTitle = Label("Add a GGUF to begin", 11.5f), modelDetails = Secondary(""), memory = Secondary(""), memoryFit = Label(""), compatibility = Secondary(""), compatibilitySummary = Secondary(""), placement = Secondary("CPU placement: Unknown"), accelerationSummary = Secondary("Acceleration: Detecting…"), effectiveCache = Secondary("Effective cache: ordinary K/V settings"), runtimeSummary = Secondary("Runtime: Bundled"), network = Secondary(""), version = Label("Checking bundled engine…"), updateStatus = Secondary(""), notice = Secondary(""), contextHint = Secondary(""), engineHint = Secondary(""), changesLabel = Secondary(""), localStatus = Label(""), lanStatus = Label(""), tailscaleStatus = Label(""), basaltStatus = Label(""), polyStatus = Secondary(""), appVersion = Secondary("");
+    readonly StatusPill statusPill = new() { Text = "Stopped" };
+    readonly UsageBar vramBar = new(), ramBar = new();
+    readonly TextBox logs = new() { Multiline = true, ReadOnly = true, ScrollBars = ScrollBars.Both, WordWrap = false, Dock = DockStyle.Fill, BorderStyle = BorderStyle.None };
+    readonly PageHost tabs = new() { Dock = DockStyle.Fill }; readonly ToolTip tips = new() { AutoPopDelay = 12000, InitialDelay = 350, ReshowDelay = 100, OwnerDraw = true };
     readonly List<Button> mutationButtons = new(); readonly List<InfoButton> helpButtons = new(); readonly System.Windows.Forms.Timer timer = new() { Interval = 1200 };
-    readonly Panel customMemoryPanel = new() { AutoSize = true, AutoSizeMode = AutoSizeMode.GrowAndShrink, Dock = DockStyle.Top }, turboPanel = new() { AutoSize = true, AutoSizeMode = AutoSizeMode.GrowAndShrink, Dock = DockStyle.Top }, turboCustomPanel = new() { AutoSize = true, AutoSizeMode = AutoSizeMode.GrowAndShrink, Dock = DockStyle.Top }, mtpPanel = new() { AutoSize = true, AutoSizeMode = AutoSizeMode.GrowAndShrink, Dock = DockStyle.Top }, ngramPanel = new() { AutoSize = true, AutoSizeMode = AutoSizeMode.GrowAndShrink, Dock = DockStyle.Top }, compatibilityPanel = new() { AutoSize = true, AutoSizeMode = AutoSizeMode.GrowAndShrink, Dock = DockStyle.Top };
+    readonly List<NavButton> nav = new();
+    readonly Box customMemoryPanel = new(), turboPanel = new(), turboCustomPanel = new(), mtpPanel = new(), ngramPanel = new(), compatibilityPanel = new();
+    readonly Box customEngineList = new();
     readonly int[] cacheStops = { 0, 1, 2, 3, 4, 5, 6, 7, 8 };
     internal static readonly string[] SupportedCacheTypes = { "F32", "F16", "BF16", "Q8_0", "Q5_1", "Q5_0", "Q4_1", "Q4_0", "IQ4_NL" };
     readonly string[] cacheTypes = SupportedCacheTypes;
     List<int> contextStops = new();
-    Button start = null!, stop = null!, restart = null!, save = null!, compatibilityToggle = null!;
+    Button start = null!, stop = null!, restart = null!, save = null!, compatibilityToggle = null!, restorePreset = null!;
     Button installUpdateButton = null!;
     Button releaseNotesButton = null!;
+    Panel modelPage = null!, enginesPage = null!, advancedPage = null!, networkPage = null!, logsPage = null!, settingsPage = null!;
+    Control basaltPackRow = null!, emptyModels = null!, modelDetailsRow = null!, llamaSlotsRow = null!, polySlotsRow = null!, tailscaleInstallRow = null!, tailscaleShareRow = null!, qwenCard = null!, moeCard = null!;
+    CardPanel turboCard = null!;
+    bool tailscaleInstalled;
     EngineUpdateCheck? checkedEngineUpdate;
     bool suppressAutoUpdateCheck, updateCheckRunning;
     HelpPopover? helpPopover, policyPopover;
+    Palette pal = Palette.Create(true, false);
     Color windowColor, surfaceColor, inputColor, borderColor, foregroundColor, secondaryColor, accentColor, positiveColor, cautionColor, dangerColor;
     Profile? Selected => models.SelectedItem as Profile;
+    static string AppVersion
+    {
+        get
+        {
+            string v = Application.ProductVersion;
+            int plus = v.IndexOf('+');
+            return plus > 0 ? v[..plus] : v;
+        }
+    }
     public MainForm(ConfigStore store, EngineManager engine, bool testMode = false)
     {
         this.store = store;
         this.engine = engine;
         this.testMode = testMode;
+        engine.CustomFolder = id => store.Value.CustomEngines.FirstOrDefault(e => CustomEngine.IdFor(e.Name) == id)?.Folder;
         runtime = new(store, engine);
+        SuspendLayout();
+        // Sizes below are written for 96 DPI; Windows scales them for the monitor the window opens on.
+        AutoScaleDimensions = new SizeF(96F, 96F);
+        AutoScaleMode = AutoScaleMode.Dpi;
         Text = "llama.cpp Launcher";
         Font = new Font("Segoe UI", 9.75f);
-        AutoScaleMode = AutoScaleMode.Dpi;
-        MinimumSize = new Size(700, 600);
-        RestoreWindowPlacement();
+        MinimumSize = new Size(1000, 640);
         Icon = Icon.ExtractAssociatedIcon(Environment.ProcessPath!) ?? SystemIcons.Application;
-        var root = new TableLayoutPanel { Dock = DockStyle.Fill, ColumnCount = 1, RowCount = 4, Padding = new Padding(16, 12, 16, 12) };
+        AllowDrop = true;
+
+        // Fixed frame: header across the top, page list on the left, the page, and an action bar.
+        // Nothing here rearranges itself with the window width; pages only reflow text.
+        var root = new TableLayoutPanel { Dock = DockStyle.Fill, ColumnCount = 2, RowCount = 3, Padding = Padding.Empty, Margin = Padding.Empty };
+        root.ColumnStyles.Add(new(SizeType.Absolute, 188));
         root.ColumnStyles.Add(new(SizeType.Percent, 100));
-        root.RowStyles.Add(new(SizeType.AutoSize));
         root.RowStyles.Add(new(SizeType.AutoSize));
         root.RowStyles.Add(new(SizeType.Percent, 100));
         root.RowStyles.Add(new(SizeType.AutoSize));
         Controls.Add(root);
-        var header = new TableLayoutPanel { Dock = DockStyle.Top, AutoSize = true, ColumnCount = 3, Margin = new Padding(0, 0, 0, 2) };
-        header.ColumnStyles.Add(new(SizeType.AutoSize));
+
+        var header = new TableLayoutPanel { Dock = DockStyle.Fill, AutoSize = true, ColumnCount = 3, RowCount = 1, Padding = new Padding(20, 12, 18, 10), Margin = Padding.Empty, Tag = "Chrome" };
         header.ColumnStyles.Add(new(SizeType.Percent, 100));
         header.ColumnStyles.Add(new(SizeType.AutoSize));
-        var title = Label("llama.cpp Launcher", 15.5f);
-        title.Margin = new Padding(0, 1, 0, 2);
-        header.Controls.Add(title, 0, 0);
-        theme.AccessibleName = "Theme";
-        var headerActions = new TableLayoutPanel { AutoSize = true, AutoSizeMode = AutoSizeMode.GrowAndShrink, ColumnCount = 2, RowCount = 1, Margin = Padding.Empty, Anchor = AnchorStyles.Right };
-        headerActions.ColumnStyles.Add(new(SizeType.AutoSize));
-        headerActions.ColumnStyles.Add(new(SizeType.AutoSize));
-        headerActions.Controls.Add(Combo(theme, new[] { "Dark", "Light", "System" }, width: 104), 0, 0);
-        headerActions.Controls.Add(Button("Updates", OpenUpdates), 1, 0);
-        header.Controls.Add(headerActions, 2, 0);
+        header.ColumnStyles.Add(new(SizeType.AutoSize));
+        var titleStack = new TableLayoutPanel { Dock = DockStyle.Fill, AutoSize = true, ColumnCount = 1, RowCount = 2, Margin = Padding.Empty, Tag = "Chrome" };
+        titleStack.ColumnStyles.Add(new(SizeType.Percent, 100));
+        var title = new Label { Text = "llama.cpp Launcher", AutoSize = true, UseMnemonic = false, Font = new Font("Segoe UI Semibold", 14f), Margin = new Padding(0, 0, 0, 1) };
+        hardwareText.AutoSize = false;
+        hardwareText.AutoEllipsis = true;
+        hardwareText.Height = 19;
+        hardwareText.Font = new Font("Segoe UI", 9f);
+        hardwareText.Margin = Padding.Empty;
+        titleStack.Controls.Add(title, 0, 0);
+        titleStack.Controls.Add(hardwareText, 0, 1);
+        header.Controls.Add(titleStack, 0, 0);
+        statusPill.Anchor = AnchorStyles.Right;
+        statusPill.Margin = new Padding(12, 0, 10, 0);
+        header.Controls.Add(statusPill, 1, 0);
+        var updates = Button("Check for updates", OpenUpdates);
+        updates.Anchor = AnchorStyles.Right;
+        updates.Margin = Padding.Empty;
+        header.Controls.Add(updates, 2, 0);
         root.Controls.Add(header, 0, 0);
-        hardwareText.Margin = new Padding(0, 0, 0, 7);
-        root.Controls.Add(hardwareText, 0, 1);
-        root.Controls.Add(tabs, 0, 2);
-        var footer = new TableLayoutPanel { Dock = DockStyle.Top, AutoSize = true, RowCount = 2, ColumnCount = 1, Margin = new Padding(0, 7, 0, 0) };
-        var actions = Flow();
+        root.SetColumnSpan(header, 2);
+
+        var sidebar = new TableLayoutPanel { Dock = DockStyle.Fill, ColumnCount = 1, Padding = new Padding(10, 6, 10, 12), Margin = Padding.Empty, Tag = "Chrome" };
+        sidebar.ColumnStyles.Add(new(SizeType.Percent, 100));
+        root.Controls.Add(sidebar, 0, 1);
+        tabs.Margin = Padding.Empty;
+        root.Controls.Add(tabs, 1, 1);
+
+        var footer = new TableLayoutPanel { Dock = DockStyle.Fill, AutoSize = true, ColumnCount = 4, RowCount = 2, Padding = new Padding(20, 10, 20, 8), Margin = Padding.Empty, Tag = "Chrome" };
+        footer.ColumnStyles.Add(new(SizeType.AutoSize));
+        footer.ColumnStyles.Add(new(SizeType.AutoSize));
+        footer.ColumnStyles.Add(new(SizeType.Percent, 100));
+        footer.ColumnStyles.Add(new(SizeType.AutoSize));
+        var actions = new FlowLayoutPanel { AutoSize = true, AutoSizeMode = AutoSizeMode.GrowAndShrink, WrapContents = false, Margin = Padding.Empty, Tag = "Chrome" };
         start = Button("Start", async () => await Start(false));
+        ((ThemedButton)start).Kind = ButtonKind.Primary;
+        start.MinimumSize = new Size(96, 34);
         restart = Button("Restart", async () => { await runtime.Stop(); _ = CleanVisionCache(afterStop: true); await Start(false); });
-        stop = Button("Stop / Unload", async () => await Run(async () =>
+        stop = Button("Stop", async () => await Run(async () =>
         {
             if (!runtime.Active && runtime.CanStopExisting)
             {
@@ -100,31 +150,43 @@ public sealed class MainForm : Form
             _ = CleanVisionCache(afterStop: true);
             hardware = await Task.Run(Hardware.Detect); UpdateHardwareText(); RefreshEstimates(); UpdateStatus();
         }));
+        tips.SetToolTip(stop, "Stop the server and unload the model from memory.");
         save = Button("Save", () => Save());
-        Combo(engineQuick, new[] { "llama.cpp", "PolyStrata", "Basalt" }, width: 118);
-        engineQuick.AccessibleName = "Engine";
-        engineQuick.Visible = false;
-        tips.SetToolTip(engineQuick, "Engine for this model. PolyStrata is offered for the MoE models it supports while it is enabled under Advanced; switching keeps the same port, context and KV cache settings.");
-        engineQuick.SelectedIndexChanged += async (_, _) =>
-        {
-            if (loading || Selected == null)
-                return;
-            loading = true;
-            runtimeChoice.SelectedItem = engineQuick.Text == "PolyStrata" ? PolyStrata.Runtime : engineQuick.Text == "Basalt" ? Basalt.Runtime : EngineManager.BundledRuntime;
-            loading = false;
-            await Run(ChangeRuntime);
-            SyncEngineQuick();
-        };
-        tips.SetToolTip(ollamaQuick, $"Ollama's API on port {Ollama.Port} for apps that only accept Ollama. It answers with the loaded model through this server, whose own port and API stay as they are. Details on the Network page.");
-        actions.Controls.AddRange(new Control[] { start, restart, stop, save, engineQuick, ollamaQuick, status });
+        foreach (var b in new[] { start, restart, stop, save })
+            b.MinimumSize = new Size(Math.Max(b.MinimumSize.Width, 84), 34);
+        actions.Controls.AddRange(new Control[] { start, restart, stop, save });
         footer.Controls.Add(actions, 0, 0);
+        changesLabel.Dock = DockStyle.None;
+        changesLabel.Anchor = AnchorStyles.Left;
+        changesLabel.Margin = new Padding(6, 0, 0, 0);
+        footer.Controls.Add(changesLabel, 1, 0);
+        tips.SetToolTip(ollamaQuick, $"Ollama's API on port {Ollama.Port} for apps that only accept Ollama. It answers with the loaded model through this server, whose own port and API stay as they are. Details on the Network page.");
+        ollamaQuick.Anchor = AnchorStyles.Right;
+        footer.Controls.Add(ollamaQuick, 3, 0);
+        // The message line has a fixed height so a new message never moves the page above it.
+        notice.AutoSize = false;
+        notice.AutoEllipsis = true;
+        notice.Height = 36;
+        notice.Dock = DockStyle.Fill;
+        notice.Margin = new Padding(0, 6, 0, 0);
         footer.Controls.Add(notice, 0, 1);
-        root.Controls.Add(footer, 0, 3);
+        footer.SetColumnSpan(notice, 4);
+        root.Controls.Add(footer, 0, 2);
+        root.SetColumnSpan(footer, 2);
+
         BuildModel();
+        BuildEngines();
         BuildAdvanced();
         BuildNetwork();
         BuildDiagnostics();
-        BuildAbout();
+        BuildSettings();
+        BuildNavigation(sidebar);
+        // Status lines that are often empty take no space until they have something to say.
+        foreach (var line in new[] { updateStatus, engineHint })
+        {
+            line.Visible = line.Text.Length > 0;
+            line.TextChanged += (_, _) => line.Visible = line.Text.Length > 0;
+        }
         tips.Popup += SizeToolTip;
         tips.Draw += DrawToolTip;
         theme.SelectedItem = store.Value.Theme;
@@ -143,6 +205,13 @@ public sealed class MainForm : Form
         memorySafety.SelectionChangeCommitted += (_, _) => ShowPolicyNotice(memorySafety, memorySafety.Text, false);
         defaultMemorySafety.SelectedIndexChanged += DefaultMemorySafetyChanged;
         defaultMemorySafety.SelectionChangeCommitted += (_, _) => ShowPolicyNotice(defaultMemorySafety, defaultMemorySafety.Text, true);
+        defaultEngine.SelectedIndexChanged += (_, _) =>
+        {
+            if (loading || defaultEngine.SelectedItem is not string id) return;
+            store.Value.DefaultRuntime = id;
+            store.Save();
+            notice.Text = $"Models you add from now on will use {EngineName(id)}. Existing models keep their engine.";
+        };
         gpu.TextChanged += (_, _) => Changed();
         thinking.CheckedChanged += (_, _) => Changed();
         flash.CheckedChanged += (_, _) => Changed();
@@ -153,10 +222,11 @@ public sealed class MainForm : Form
         turboEnabled.CheckedChanged += (_, _) => Changed();
         showTurbo.CheckedChanged += ShowTurboChanged;
         showPoly.CheckedChanged += ShowPolyChanged;
-        polyRoot.Leave += (_, _) => { if (!loading && store.Value.PolyStrataRoot != polyRoot.Text.Trim()) { store.Value.PolyStrataRoot = polyRoot.Text.Trim(); store.Save(); } };
-        basaltRoot.Leave += (_, _) => { if (!loading && store.Value.BasaltRoot != basaltRoot.Text.Trim()) { store.Value.BasaltRoot = basaltRoot.Text.Trim(); store.Save(); } };
-        basaltPack.Leave += (_, _) => { if (!loading && Selected != null && Selected.BasaltPack != basaltPack.Text.Trim()) { Selected.BasaltPack = basaltPack.Text.Trim(); store.Save(); } };
-        lan.CheckedChanged += (_, _) => Changed();
+        polyRoot.Leave += (_, _) => { if (!loading && store.Value.PolyStrataRoot != polyRoot.Text.Trim()) { store.Value.PolyStrataRoot = polyRoot.Text.Trim(); store.Save(); RefreshEngineStatus(); } };
+        basaltRoot.Leave += (_, _) => { if (!loading && store.Value.BasaltRoot != basaltRoot.Text.Trim()) { store.Value.BasaltRoot = basaltRoot.Text.Trim(); store.Save(); RefreshEngineStatus(); } };
+        basaltPack.Leave += (_, _) => { if (!loading && Selected != null && Selected.BasaltPack != basaltPack.Text.Trim()) { Selected.BasaltPack = basaltPack.Text.Trim(); store.Save(); RefreshEstimates(); } };
+        lan.CheckedChanged += (_, _) => { Changed(); UpdateStatus(); };
+        port.ValueChanged += (_, _) => UpdateStatus();
         foreach (var box in new[] { custom, projector, template, draftModel, modelFolder })
             box.TextChanged += (_, _) => Changed();
         contextSlider.ValueChanged += (_, _) => { if (!loading && contextStops.Count > 0) context.Value = Math.Clamp(contextStops[contextSlider.Value], (int)context.Minimum, (int)context.Maximum); };
@@ -165,26 +235,55 @@ public sealed class MainForm : Form
         cacheKSlider.ValueCommitted += (_, _) => CacheChanged(cacheK, cacheKSlider);
         cacheVSlider.ValueCommitted += (_, _) => CacheChanged(cacheV, cacheVSlider);
         runtime.Changed += () => { if (IsHandleCreated && !IsDisposed) BeginInvoke(() => { UpdateStatus(); if (Selected != null && info != null) RefreshEstimates(); }); };
-        timer.Tick += (_, _) => { UpdateStatus(); if (tabs.SelectedIndex == 3) { var current = runtime.LogText; if (logs.Text != current) { logs.Text = current; logs.SelectionStart = logs.TextLength; logs.ScrollToCaret(); } } };
+        timer.Tick += (_, _) => { UpdateStatus(); if (tabs.SelectedTab == logsPage) RefreshLogs(); };
         timer.Start();
+        tabs.SelectedIndexChanged += async (_, _) =>
+        {
+            foreach (var item in nav)
+                item.Selected = item.Tag == tabs.SelectedTab;
+            if (tabs.SelectedTab == logsPage)
+                RefreshLogs();
+            if (tabs.SelectedTab == networkPage)
+                RefreshTailscale();
+            if (tabs.SelectedTab == enginesPage)
+            {
+                RefreshEngineStatus();
+                if (store.Value.CheckUpdatesOnOpen && !suppressAutoUpdateCheck)
+                    await CheckForUpdates();
+            }
+        };
+        DragEnter += (_, e) => { if (e.Data?.GetDataPresent(DataFormats.FileDrop) == true) e.Effect = DragDropEffects.Copy; };
+        DragDrop += async (_, e) => { if (e.Data?.GetData(DataFormats.FileDrop) is string[] paths) await Run(async () => { tabs.SelectedTab = modelPage; foreach (var path in paths.Where(x => x.EndsWith(".gguf", StringComparison.OrdinalIgnoreCase))) await AddModel(path); }); };
         if (!testMode)
-            Shown += async (_, _) => await Initialize();
+            Shown += async (_, _) =>
+            {
+                tabs.Prepare();
+                NativeTheme.Apply(this, pal.Dark);
+                await Initialize();
+            };
         FormClosing += OnClosing;
+        ResizeBegin += (_, _) => ThemedScrollHost.LiveResize = true;
+        ResizeEnd += (_, _) => EndLiveResize();
         HandleCreated += (_, _) => ApplyTheme();
         ApplyTheme();
+        ResumeLayout(false);
+        PerformLayout();
+        // Placement is restored after scaling so a saved size is not scaled a second time.
+        RestoreWindowPlacement();
     }
     static Label Label(string text, float size = 9.75f) => new() { Text = text, UseMnemonic = false, AutoSize = true, Font = new Font("Segoe UI", size, size > 11 ? FontStyle.Bold : FontStyle.Regular), Margin = new Padding(0, 3, 0, 4), Dock = DockStyle.Top };
     static Label Secondary(string text) => new() { Text = text, UseMnemonic = false, AutoSize = true, Font = new Font("Segoe UI", 9f), Margin = new Padding(0, 3, 0, 4), Dock = DockStyle.Top };
     static Label Section(string text) => new() { Text = text, UseMnemonic = false, AutoSize = true, Font = new Font("Segoe UI Semibold", 11.25f), Margin = new Padding(0, 9, 0, 3), Dock = DockStyle.Top };
+    static Label CardTitle(string text) => new() { Text = text, UseMnemonic = false, AutoSize = true, Font = new Font("Segoe UI Semibold", 11f), Margin = new Padding(0, 0, 4, 0), Anchor = AnchorStyles.Left, Tag = "SingleLineFieldLabel" };
     static FlowLayoutPanel Flow(params Control[] controls)
     {
-        var p = new FlowLayoutPanel { AutoSize = true, AutoSizeMode = AutoSizeMode.GrowAndShrink, Dock = DockStyle.Top, WrapContents = true, Margin = new Padding(0, 2, 0, 2) };
+        var p = new WrapFlow { AutoSize = true, AutoSizeMode = AutoSizeMode.GrowAndShrink, Dock = DockStyle.Top, WrapContents = true, Margin = new Padding(0, 2, 0, 2) };
         p.Controls.AddRange(controls);
         return p;
     }
     Button Button(string text, Action action)
     {
-        var b = new ThemedButton { Text = text, AutoSize = true, AutoSizeMode = AutoSizeMode.GrowAndShrink, MinimumSize = new Size(0, 30), Padding = new Padding(10, 4, 10, 4), Margin = new Padding(0, 2, 7, 2), FlatStyle = FlatStyle.Flat };
+        var b = new ThemedButton { Text = text, AutoSize = true, AutoSizeMode = AutoSizeMode.GrowAndShrink, MinimumSize = new Size(0, 32), Padding = new Padding(12, 4, 12, 4), Margin = new Padding(0, 3, 8, 3) };
         b.Click += (_, _) => { try { action(); } catch (Exception ex) { ShowError(ex); } };
         return b;
     }
@@ -192,6 +291,8 @@ public sealed class MainForm : Form
     {
         return Button(text, () => { _ = Run(action); });
     }
+    Button LinkButton(string text, string url) => Button(text, () => Process.Start(new ProcessStartInfo(url) { UseShellExecute = true }));
+    StatusPill Badge(string text, Tone tone) => new() { Text = text, Tone = tone, ShowDot = false, Anchor = AnchorStyles.Left, Margin = new Padding(6, 0, 2, 0), Font = new Font("Segoe UI Semibold", 8.25f) };
     ComboBox Combo(ComboBox c, IEnumerable<string> items, bool editable = false, int width = 150)
     {
         c.DropDownStyle = editable ? ComboBoxStyle.DropDown : ComboBoxStyle.DropDownList;
@@ -205,14 +306,17 @@ public sealed class MainForm : Form
             bool highlighted = !closedControl && (e.State & DrawItemState.Selected) != 0;
             using var bg = new SolidBrush(highlighted ? accentColor : c.BackColor);
             e.Graphics.FillRectangle(bg, e.Bounds);
-            TextRenderer.DrawText(e.Graphics, c.GetItemText(c.Items[e.Index]), c.Font, e.Bounds, c.ForeColor,
-                TextFormatFlags.VerticalCenter | TextFormatFlags.Left | TextFormatFlags.EndEllipsis);
+            string text = c.GetItemText(c.Items[e.Index]) ?? "";
+            if (c is ThemedComboBox { DisplayText: { } display })
+                text = display(text);
+            TextRenderer.DrawText(e.Graphics, text, c.Font, Rectangle.Inflate(e.Bounds, -2, 0), highlighted ? Color.White : c.Enabled ? c.ForeColor : secondaryColor,
+                TextFormatFlags.VerticalCenter | TextFormatFlags.Left | TextFormatFlags.EndEllipsis | TextFormatFlags.NoPrefix);
         };
         c.Width = width;
         c.MinimumSize = new Size(width, c.MinimumSize.Height);
         c.IntegralHeight = false;
         c.DropDownHeight = 240;
-        c.Margin = new Padding(0, 2, 7, 2);
+        c.Margin = new Padding(0, 3, 8, 3);
         c.DropDownClosed += (_, _) =>
         {
             if (c.DropDownStyle == ComboBoxStyle.DropDown)
@@ -239,62 +343,129 @@ public sealed class MainForm : Form
         n.Minimum = min;
         n.Maximum = max;
         n.ThousandsSeparator = n != port;
-        n.Width = 82;
-        n.Margin = new Padding(0, 2, 4, 2);
+        n.Width = 90;
+        n.Margin = new Padding(0, 3, 4, 3);
         return n;
     }
-    TableLayoutPanel Page(string name)
+    // A scrolling page with a title. Content is capped in width and left-aligned, like Windows Settings.
+    Box Page(string name, string subtitle, out Panel tabPage, Control? action = null)
     {
-        var page = new TabPage(name) { Padding = new Padding(10) };
-        tabs.TabPages.Add(page);
-        var scroll = new ThemedScrollHost { Dock = DockStyle.Fill };
-        page.Controls.Add(scroll);
-        var stack = new TableLayoutPanel { ColumnCount = 1, Dock = DockStyle.Top, AutoSize = true, AutoSizeMode = AutoSizeMode.GrowAndShrink, Padding = new Padding(3, 1, 8, 8) };
-        stack.ColumnStyles.Add(new(SizeType.Percent, 100));
+        tabPage = new Panel { Text = name, AccessibleName = name, AccessibleRole = AccessibleRole.PropertyPage, Padding = Padding.Empty };
+        tabs.AddPage(tabPage);
+        var scroll = new ThemedScrollHost { Dock = DockStyle.Fill, MaxContentWidth = 1060, AccessibleName = name + " page" };
+        tabPage.Controls.Add(scroll);
+        var stack = new Box { Padding = new Padding(26, 20, 22, 20) };
         scroll.SetContent(stack);
-        stack.Layout += (_, _) => WrapLabels(stack);
+        Add(stack, PageHeader(name, subtitle, action));
         return stack;
     }
-    static void WrapLabels(Control parent)
+    static Box VStack(Padding? padding = null, Padding? margin = null) => new() { Padding = padding ?? Padding.Empty, Margin = margin ?? Padding.Empty };
+    static Box HRow(Padding? margin = null) => new() { Horizontal = true, Margin = margin ?? Padding.Empty };
+    static Box PageHeader(string name, string subtitle, Control? action)
     {
-        foreach (Control c in parent.Controls)
+        var text = VStack();
+        var title = new Label { Text = name, AutoSize = true, UseMnemonic = false, Font = new Font("Segoe UI Semibold", 16f), Margin = new Padding(0, 0, 0, 2) };
+        var sub = Secondary(subtitle);
+        sub.Font = new Font("Segoe UI", 9.75f);
+        sub.Margin = Padding.Empty;
+        text.Add(title, Fit.Fill);
+        text.Add(sub, Fit.Fill);
+        var head = HRow(new Padding(0, 0, 0, 14));
+        head.Add(text, Fit.Fill);
+        if (action != null)
         {
-            if (c is Label { Tag: "SingleLineFieldLabel" })
-                continue;
-            if (c is Label l)
-                l.MaximumSize = new Size(Math.Max(100, parent.ClientSize.Width - l.Margin.Horizontal - 10), 0);
-            else if (c is FlowLayoutPanel flow)
-                // Auto-sized flow rows otherwise keep the preferred width of a
-                // long dynamic sentence (notably Flash-Next CPU-MoE placement)
-                // and force sibling rows beyond a narrow two-column page.
-                flow.MaximumSize = new Size(Math.Max(100, parent.ClientSize.Width - flow.Margin.Horizontal - 10), 0);
-            else
-                WrapLabels(c);
+            action.Margin = new Padding(16, 0, 0, 0);
+            head.Add(action, Fit.Auto);
         }
+        return head;
     }
-    static void Add(TableLayoutPanel stack, Control c)
+    CardPanel Card(Box parent, string title, string? subtitle = null, string? help = null, Control? badge = null, Control? action = null)
     {
+        var card = NewCard(title, subtitle, help, badge, action);
+        Add(parent, card);
+        return card;
+    }
+    CardPanel NewCard(string title, string? subtitle = null, string? help = null, Control? badge = null, Control? action = null)
+    {
+        var card = new CardPanel();
+        var head = HRow(new Padding(0, 0, 0, subtitle == null ? 6 : 1));
+        var titleRow = new FlowLayoutPanel { AutoSize = true, AutoSizeMode = AutoSizeMode.GrowAndShrink, WrapContents = false, Margin = Padding.Empty };
+        titleRow.Controls.Add(CardTitle(title));
+        if (badge != null) titleRow.Controls.Add(badge);
+        if (help != null) titleRow.Controls.Add(Info(help));
+        head.Add(titleRow, Fit.Fill);
+        if (action != null)
+        {
+            action.Margin = new Padding(12, 0, 0, 0);
+            head.Add(action, Fit.Auto);
+        }
+        Add(card, head);
+        if (subtitle != null)
+        {
+            var sub = Secondary(subtitle);
+            sub.Margin = new Padding(0, 0, 0, 8);
+            Add(card, sub);
+        }
+        return card;
+    }
+    // Stacks a control full width. Boxes measure wrapped text at its real width, so labels need no help.
+    static void Add(Control parent, Control c)
+    {
+        if (parent is Box box)
+        {
+            box.Add(c, Fit.Fill);
+            return;
+        }
+        var stack = (TableLayoutPanel)parent;
         int row = stack.RowCount++;
         stack.RowStyles.Add(new(SizeType.AutoSize));
         stack.Controls.Add(c, 0, row);
         c.Dock = DockStyle.Top;
     }
-    void Row(TableLayoutPanel stack, string title, Control control, string? help = null)
+    static Control Caption(string title, InfoButton? info)
     {
-        var row = new TableLayoutPanel { Dock = DockStyle.Top, AutoSize = true, AutoSizeMode = AutoSizeMode.GrowAndShrink, ColumnCount = 2, RowCount = 1, Margin = new Padding(0, 2, 0, 2) };
-        row.RowStyles.Add(new(SizeType.AutoSize));
-        row.ColumnStyles.Add(new(SizeType.Absolute, 160));
-        row.ColumnStyles.Add(new(SizeType.Percent, 100));
-        var caption = help == null ? (Control)Label(title) : Flow(Label(title), Info(help));
-        row.Controls.Add(caption, 0, 0);
-        if (control is TextBox)
-            control.Dock = DockStyle.Fill;
-        else
-            control.Anchor = AnchorStyles.Left;
+        var label = new Label { Text = title, UseMnemonic = false, AutoSize = true, Margin = new Padding(0, 0, 2, 0) };
+        if (info == null)
+            return label;
+        var flow = new FlowLayoutPanel { AutoSize = true, AutoSizeMode = AutoSizeMode.GrowAndShrink, WrapContents = false, Margin = Padding.Empty };
+        label.Margin = new Padding(0, 4, 2, 0);
+        flow.Controls.Add(label);
+        flow.Controls.Add(info);
+        return flow;
+    }
+    // A labeled setting: caption on the left in a fixed column, control on the right.
+    Box Row(Box stack, string title, Control control, string? help = null, int captionWidth = 150)
+    {
+        var row = HRow(new Padding(0, 2, 0, 2));
+        row.Add(Caption(title, help == null ? null : Info(help)), Fit.Fixed, captionWidth);
         if (string.IsNullOrWhiteSpace(control.AccessibleName))
             control.AccessibleName = title;
-        row.Controls.Add(control, 1, 0);
+        row.Add(control, control is TextBox || control.Tag as string == "Fill" ? Fit.Fill : Fit.Auto);
         Add(stack, row);
+        return row;
+    }
+    // A text box that fills the row, followed by buttons.
+    static Box PathField(TextBox box, params Button[] buttons)
+    {
+        var field = HRow();
+        field.Tag = "Fill";
+        box.Margin = new Padding(0, 4, 8, 4);
+        field.Add(box, Fit.Fill);
+        for (int i = 0; i < buttons.Length; i++)
+        {
+            buttons[i].Margin = new Padding(0, 2, i == buttons.Length - 1 ? 0 : 6, 2);
+            field.Add(buttons[i], Fit.Auto);
+        }
+        return field;
+    }
+    // A label that wraps beside a help button.
+    Box LabelWithInfo(Label label, string help)
+    {
+        var row = HRow(new Padding(0, 2, 0, 2));
+        label.Margin = new Padding(0, 3, 4, 3);
+        row.Add(label, Fit.Fill);
+        row.Add(Info(help), Fit.Auto);
+        return row;
     }
     InfoButton Info(string text)
     {
@@ -315,33 +486,26 @@ public sealed class MainForm : Form
         ConfigureSlider(bar, accessibleName);
         bar.Maximum = cacheStops.Length - 1;
     }
-    void SliderRow(TableLayoutPanel stack, string title, Control sliderControl, Control exact, string? help = null)
+    // Caption, slider and exact value on one line, in fixed proportions.
+    void SliderRow(Box stack, string title, Control sliderControl, Control exact, string? help = null)
     {
-        var row = new TableLayoutPanel { Dock = DockStyle.Top, AutoSize = true, ColumnCount = 2, RowCount = 2, Margin = new Padding(0, 1, 0, 2) };
-        row.ColumnStyles.Add(new(SizeType.Percent, 100));
-        row.ColumnStyles.Add(new(SizeType.Absolute, 118));
-        row.RowStyles.Add(new(SizeType.AutoSize));
-        row.RowStyles.Add(new(SizeType.AutoSize));
-        var caption = help == null ? (Control)Label(title) : Flow(Label(title), Info(help));
-        row.Controls.Add(caption, 0, 0);
-        exact.Anchor = AnchorStyles.Top | AnchorStyles.Left;
-        row.Controls.Add(exact, 1, 0);
-        sliderControl.Dock = DockStyle.Fill;
-        sliderControl.Margin = new Padding(0, 0, 7, 0);
-        row.Controls.Add(sliderControl, 0, 1);
-        row.SetColumnSpan(sliderControl, 2);
+        var row = HRow(new Padding(0, 2, 0, 2));
+        row.Add(Caption(title, help == null ? null : Info(help)), Fit.Fixed, 90);
+        sliderControl.MinimumSize = new Size(80, sliderControl.Height);
+        sliderControl.MaximumSize = new Size(0, sliderControl.Height);
+        sliderControl.Margin = new Padding(0, 0, 10, 0);
+        row.Add(sliderControl, Fit.Fill);
+        exact.Margin = new Padding(0, 3, 0, 3);
+        row.Add(exact, Fit.Auto);
         Add(stack, row);
     }
     Control Field(string title, Control control, string? help = null)
     {
-        var field = new TableLayoutPanel { AutoSize = false, Height = 32, Dock = DockStyle.Fill, ColumnCount = 2, Margin = Padding.Empty };
-        field.ColumnStyles.Add(new(SizeType.Absolute, title == "UBatch" ? 68 : 60));
-        field.ColumnStyles.Add(new(SizeType.Percent, 100));
-        field.Controls.Add(help == null ? FieldLabel(title) : Flow(FieldLabel(title), Info(help)), 0, 0);
+        var field = HRow();
+        field.Add(help == null ? FieldLabel(title) : (Control)Flow(FieldLabel(title), Info(help)), Fit.Fixed, 62);
         if (string.IsNullOrWhiteSpace(control.AccessibleName))
             control.AccessibleName = title;
-        control.Anchor = AnchorStyles.Left;
-        field.Controls.Add(control, 1, 0);
+        field.Add(control, Fit.Auto);
         return field;
     }
     static Label FieldLabel(string text) => new()
@@ -350,26 +514,19 @@ public sealed class MainForm : Form
         UseMnemonic = false,
         AutoSize = false,
         AutoEllipsis = true,
-        Dock = DockStyle.Fill,
+        Height = 26,
         TextAlign = ContentAlignment.MiddleLeft,
         Font = new Font("Segoe UI", 9.75f),
         Margin = Padding.Empty,
         Tag = "SingleLineFieldLabel"
     };
-    static Control Field(Control control)
+    static Control Field(Control control) => control;
+    void PairRow(Box stack, Control left, Control right)
     {
-        var field = new Panel { AutoSize = true, Dock = DockStyle.Fill, Margin = Padding.Empty };
-        control.Location = new Point(0, 4);
-        field.Controls.Add(control);
-        return field;
-    }
-    void PairRow(TableLayoutPanel stack, Control left, Control right)
-    {
-        var row = new TableLayoutPanel { Dock = DockStyle.Top, AutoSize = false, Height = 34, ColumnCount = 2, Margin = new Padding(0, 1, 0, 1) };
-        row.ColumnStyles.Add(new(SizeType.Percent, 50));
-        row.ColumnStyles.Add(new(SizeType.Percent, 50));
-        row.Controls.Add(left, 0, 0);
-        row.Controls.Add(right, 1, 0);
+        var row = HRow(new Padding(0, 1, 0, 1));
+        row.MinimumSize = new Size(0, 36);
+        row.Add(left, Fit.Fill);
+        row.Add(right, Fit.Fill);
         Add(stack, row);
     }
     void BuildCustomMemoryPanel()
@@ -378,9 +535,9 @@ public sealed class MainForm : Form
         customVramReserve.Increment = customRamReserve.Increment = 0.5m;
         customVramReserve.Maximum = 128;
         customRamReserve.Maximum = 1024;
-        customVramReserve.Width = customRamReserve.Width = 100;
+        customVramReserve.Width = customRamReserve.Width = 86;
         Combo(customAction, MemoryPolicies.CustomActions, width: 120);
-        var stack = new TableLayoutPanel { Dock = DockStyle.Top, AutoSize = true, ColumnCount = 1, Padding = new Padding(0, 2, 0, 4), Margin = Padding.Empty };
+        var stack = VStack(padding: new Padding(0, 2, 0, 4));
         customVramReserve.AccessibleName = "Custom VRAM reserve in GiB";
         customRamReserve.AccessibleName = "Custom RAM reserve in GiB";
         customAction.AccessibleName = "Custom over-budget action";
@@ -391,21 +548,19 @@ public sealed class MainForm : Form
     }
     void BuildTurboQuantPanel()
     {
-        var stack = new TableLayoutPanel { Dock = DockStyle.Top, AutoSize = true, ColumnCount = 1, Padding = new Padding(0, 2, 0, 5), Margin = Padding.Empty };
-        Add(stack, Section("TurboQuant KV cache (Experimental)"));
+        var stack = VStack(padding: new Padding(0, 6, 0, 5));
+        var heading = new Label { Text = "TurboQuant KV cache", UseMnemonic = false, AutoSize = true, Font = new Font("Segoe UI Semibold", 10f), Margin = new Padding(0, 4, 4, 2), Anchor = AnchorStyles.Left, Tag = "SingleLineFieldLabel" };
+        Add(stack, Flow(heading, Badge("Experimental", Tone.Caution)));
         Add(stack, Flow(turboEnabled, Info("TurboQuant is a native CUDA KV-cache codec. It compresses the attention cache after writing it, which can save substantial VRAM at long context. It does not change or requantize the model weights. Quality-first keeps K at Q8 and uses Turbo4 for V; more aggressive compression can reduce output quality and must be validated for each model.")));
         Combo(turboPreset, new[] { "Quality-first", "Balanced", "Memory saver", "Custom" }, width: 150);
-        Row(stack, "Preset", turboPreset, "Quality-first uses Q8 K + Turbo4 V. Balanced uses Turbo4/Turbo4. Memory saver uses Turbo4 K + Turbo3 V on supported models, so it uses less cache memory than Balanced. Flash-Next cannot compress its indexer K cache, so Memory saver uses Q8 K + Turbo3 V there. Turbo3 remains experimental until measured on this model. Custom exposes only codecs provided by the pinned native runtime.");
-        var customStack = new TableLayoutPanel { Dock = DockStyle.Top, AutoSize = true, ColumnCount = 1, Margin = Padding.Empty };
-        Combo(turboK, new[] { "Q8_0", "Turbo4", "Turbo3" }, width: 110);
-        Combo(turboV, new[] { "Q8_0", "Turbo4", "Turbo3" }, width: 110);
+        Row(stack, "Preset", turboPreset, "Quality-first uses Q8 K + Turbo4 V. Balanced uses Turbo4/Turbo4. Memory saver uses Turbo4 K + Turbo3 V on supported models, so it uses less cache memory than Balanced. Flash-Next cannot compress its indexer K cache, so Memory saver uses Q8 K + Turbo3 V there. Turbo3 remains experimental until measured on this model. Custom exposes only codecs provided by the pinned native runtime.", 98);
+        var customStack = VStack();
+        Combo(turboK, new[] { "Q8_0", "Turbo4", "Turbo3" }, width: 88);
+        Combo(turboV, new[] { "Q8_0", "Turbo4", "Turbo3" }, width: 88);
         PairRow(customStack, Field("K cache", turboK), Field("V cache", turboV));
         turboCustomPanel.Controls.Add(customStack);
         Add(stack, turboCustomPanel);
-        // This sentence is intentionally long. A normal AutoSize label makes
-        // the nested table demand its full unwrapped width and overflow the
-        // Context column at the supported 700 px window. Give it a bounded
-        // two-line region so Dock can follow the actual column width.
+        // A bounded two-line region: an auto-sized label would demand its full unwrapped width.
         effectiveCache.AutoSize = false;
         effectiveCache.Height = 38;
         Add(stack, effectiveCache);
@@ -444,141 +599,293 @@ public sealed class MainForm : Form
         e.Graphics.DrawRectangle(border, 0, 0, e.Bounds.Width - 1, e.Bounds.Height - 1);
         TextRenderer.DrawText(e.Graphics, e.ToolTipText, Font, Rectangle.Inflate(e.Bounds, -8, -5), foregroundColor, TextFormatFlags.WordBreak | TextFormatFlags.TextBoxControl);
     }
+    void BuildNavigation(TableLayoutPanel sidebar)
+    {
+        // Glyphs exist in both Segoe Fluent Icons (Windows 11) and Segoe MDL2 Assets (Windows 10).
+        var entries = new (Panel Page, string Glyph)[]
+        {
+            (modelPage, "\uE8F1"), (enginesPage, "\uE945"), (advancedPage, "\uE9E9"),
+            (networkPage, "\uE774"), (logsPage, "\uE9D9"), (settingsPage, "\uE713")
+        };
+        foreach (var (page, glyph) in entries)
+        {
+            var item = new NavButton { Text = page.Text, Glyph = glyph, Tag = page, AccessibleName = page.Text };
+            item.Click += (_, _) => tabs.SelectedTab = page;
+            nav.Add(item);
+            sidebar.RowStyles.Add(new(SizeType.AutoSize));
+            sidebar.Controls.Add(item, 0, sidebar.RowCount++);
+        }
+        sidebar.RowStyles.Add(new(SizeType.Percent, 100));
+        sidebar.Controls.Add(new Panel { Dock = DockStyle.Fill, Margin = Padding.Empty, Tag = "Chrome" }, 0, sidebar.RowCount++);
+        appVersion.Text = "Version " + AppVersion;
+        appVersion.Margin = new Padding(12, 0, 0, 0);
+        sidebar.RowStyles.Add(new(SizeType.AutoSize));
+        sidebar.Controls.Add(appVersion, 0, sidebar.RowCount++);
+        nav[0].Selected = true;
+    }
     void BuildModel()
     {
-        var page = Page("Model");
-        Combo(models, Array.Empty<string>(), width: 420);
-        var add = Button("Add", () => BrowseModel());
+        var page = Page("Model", "Choose a GGUF model, the engine that runs it, and how much memory it may use.", out modelPage);
+        var modelCard = Card(page, "GGUF model");
+        Combo(models, Array.Empty<string>(), width: 300);
+        models.AccessibleName = "Model";
+        var add = Button("Add model…", () => BrowseModel());
         var remove = Button("Remove", () => RemoveModel());
+        tips.SetToolTip(remove, "Remove this model from the launcher. The GGUF file itself is not deleted.");
         mutationButtons.AddRange(new[] { add, remove });
-        var modelRow = new TableLayoutPanel { Dock = DockStyle.Top, AutoSize = true, ColumnCount = 3, Margin = new Padding(0, 0, 0, 2) };
-        modelRow.ColumnStyles.Add(new(SizeType.Percent, 100));
-        modelRow.ColumnStyles.Add(new(SizeType.AutoSize));
-        modelRow.ColumnStyles.Add(new(SizeType.AutoSize));
-        models.Dock = DockStyle.Fill;
-        modelRow.Controls.Add(models, 0, 0);
-        modelRow.Controls.Add(add, 1, 0);
-        modelRow.Controls.Add(remove, 2, 0);
-        Add(page, modelRow);
-        Add(page, modelDetails);
-        var essentials = new TableLayoutPanel { Dock = DockStyle.Top, AutoSize = true, ColumnCount = 2, Margin = Padding.Empty };
-        essentials.ColumnStyles.Add(new(SizeType.Percent, 52));
-        essentials.ColumnStyles.Add(new(SizeType.Percent, 48));
-        var memoryColumn = new TableLayoutPanel { Dock = DockStyle.Top, AutoSize = true, ColumnCount = 1, Margin = new Padding(0, 0, 8, 0) };
-        var performanceColumn = new TableLayoutPanel { Dock = DockStyle.Top, AutoSize = true, ColumnCount = 1, Margin = new Padding(8, 0, 0, 0) };
-        essentials.Controls.Add(memoryColumn, 0, 0);
-        essentials.Controls.Add(performanceColumn, 1, 0);
-        Add(page, essentials);
-        bool essentialsStacked = false;
-        bool arrangingEssentials = false;
-        void ArrangeEssentials()
-        {
-            if (arrangingEssentials || page.ClientSize.Width <= 0)
-                return;
-            bool stackColumns = page.ClientSize.Width < 700;
-            if (stackColumns == essentialsStacked)
-                return;
-            arrangingEssentials = true;
-            essentials.SuspendLayout();
-            try
-            {
-                essentialsStacked = stackColumns;
-                essentials.ColumnStyles.Clear();
-                essentials.RowStyles.Clear();
-                if (stackColumns)
-                {
-                    essentials.ColumnCount = 1;
-                    essentials.RowCount = 2;
-                    essentials.ColumnStyles.Add(new(SizeType.Percent, 100));
-                    essentials.RowStyles.Add(new(SizeType.AutoSize));
-                    essentials.RowStyles.Add(new(SizeType.AutoSize));
-                    essentials.SetCellPosition(memoryColumn, new TableLayoutPanelCellPosition(0, 0));
-                    essentials.SetCellPosition(performanceColumn, new TableLayoutPanelCellPosition(0, 1));
-                    memoryColumn.Margin = Padding.Empty;
-                    performanceColumn.Margin = new Padding(0, 8, 0, 0);
-                }
-                else
-                {
-                    essentials.ColumnCount = 2;
-                    essentials.RowCount = 1;
-                    essentials.ColumnStyles.Add(new(SizeType.Percent, 52));
-                    essentials.ColumnStyles.Add(new(SizeType.Percent, 48));
-                    essentials.RowStyles.Add(new(SizeType.AutoSize));
-                    essentials.SetCellPosition(memoryColumn, new TableLayoutPanelCellPosition(0, 0));
-                    essentials.SetCellPosition(performanceColumn, new TableLayoutPanelCellPosition(1, 0));
-                    memoryColumn.Margin = new Padding(0, 0, 8, 0);
-                    performanceColumn.Margin = new Padding(8, 0, 0, 0);
-                }
-            }
-            finally
-            {
-                essentials.ResumeLayout(true);
-                arrangingEssentials = false;
-            }
-        }
-        page.SizeChanged += (_, _) => ArrangeEssentials();
-        Add(memoryColumn, Section("Context & memory"));
+        var modelRow = HRow(new Padding(0, 0, 0, 2));
+        models.Margin = new Padding(0, 4, 8, 4);
+        modelRow.Add(models, Fit.Fill);
+        modelRow.Add(add, Fit.Auto);
+        remove.Margin = new Padding(0, 3, 0, 3);
+        modelRow.Add(remove, Fit.Auto);
+        Add(modelCard, modelRow);
+        modelDetailsRow = modelDetails;
+        Add(modelCard, modelDetails);
+        var empty = VStack(margin: new Padding(0, 4, 0, 4));
+        var emptyTitle = Label("No models yet");
+        emptyTitle.Font = new Font("Segoe UI Semibold", 10.5f);
+        Add(empty, emptyTitle);
+        Add(empty, Secondary("Click Add model… and pick a .gguf file, or drag one onto this window. The file stays where it is. Need a model? Hugging Face has thousands of GGUF models; start with one that fits your graphics memory."));
+        Add(empty, Flow(LinkButton("Find GGUF models on Hugging Face ↗", HuggingFaceGgufUrl)));
+        emptyModels = empty;
+        Add(modelCard, empty);
+        ShowEmptyState();
+        Combo(runtimeChoice, new[] { EngineManager.BundledRuntime }, width: 300);
+        ((ThemedComboBox)runtimeChoice).DisplayText = EngineName;
+        Row(modelCard, "Engine", runtimeChoice, "The engine that runs this model. llama.cpp is built in and runs every GGUF. Basalt (NVIDIA RTX 50-series only), PolyStrata and your own llama.cpp builds can be added on the Engines page. The choice is saved per model; stop the server before changing it.", 120);
+        engineHint.Margin = new Padding(120, 0, 0, 4);
+        Add(modelCard, engineHint);
+        var chooseBasaltPack = Button("Choose…", () => { if (Selected == null) throw new InvalidOperationException("Select a model first."); using var d = new OpenFileDialog { Filter = "Basalt model pack|*.basalt", CheckFileExists = true }; if (d.ShowDialog(this) == DialogResult.OK) { basaltPack.Text = Selected.BasaltPack = d.FileName; store.Save(); notice.Text = "Basalt pack saved for this model."; RefreshEstimates(); } });
+        basaltPackRow = Row(modelCard, "Basalt pack", PathField(basaltPack, chooseBasaltPack), "Basalt runs a converted .basalt pack instead of the GGUF. Convert this model with Basalt's converter, including its image projector (--mmproj) and MTP drafter (--mtp-source). The pack is saved per model.", 120);
+
+        // Two cards side by side at every window size: the layout never swaps between one and two columns.
+        var grid = HRow(new Padding(0, 0, 0, 12));
+        var memoryColumn = NewCard("Context & memory", help: "How much text the model can keep in mind (context) and how precisely that memory is stored (KV cache). Larger context and higher precision use more graphics memory.");
+        var performanceColumn = NewCard("Performance");
+        memoryColumn.Margin = new Padding(0, 0, 6, 0);
+        performanceColumn.Margin = new Padding(6, 0, 0, 0);
+        grid.Add(memoryColumn, Fit.Fill, 1, fillHeight: true);
+        grid.Add(performanceColumn, Fit.Fill, 1, fillHeight: true);
+        Add(page, grid);
         Num(context, 256, 1048576);
+        context.Width = 112;
         ConfigureSlider(contextSlider, "Context tokens");
         SliderRow(memoryColumn, "Context", contextSlider, context, "Exact imported values are preserved. Slider stops use readable context landmarks; model limits and memory recommendations are shown separately.");
-        Combo(cacheK, cacheTypes, width: 118);
-        Combo(cacheV, cacheTypes, width: 118);
+        Combo(cacheK, cacheTypes, width: 112);
+        Combo(cacheV, cacheTypes, width: 112);
         ConfigureCacheSlider(cacheKSlider, "K cache precision");
         ConfigureCacheSlider(cacheVSlider, "V cache precision");
         SliderRow(memoryColumn, "K cache", cacheKSlider, cacheK, "The slider and dropdown edit the same K-cache setting. Choosing an ordinary cache type turns TurboQuant off so your selected K/V values become effective. Lower precision reduces KV memory; supported combinations depend on the model and backend.");
         SliderRow(memoryColumn, "V cache", cacheVSlider, cacheV, "The slider and dropdown edit the same V-cache setting. Choosing an ordinary cache type turns TurboQuant off so your selected K/V values become effective. Imported types are preserved when opening this page. Restart a running server to apply changes.");
+        Add(memoryColumn, contextHint);
         BuildTurboQuantPanel();
         Add(memoryColumn, turboPanel);
         Combo(memorySafety, MemoryPolicies.Names, width: 116);
         memorySafety.AccessibleName = "Memory safety";
         var memorySafetyField = Flow(memorySafety, Info(MemoryPolicies.Balanced.Help + " " + MemoryPolicies.Off.Help));
+        memorySafetyField.WrapContents = false;
+        memorySafetyField.Margin = Padding.Empty;
         BuildCustomMemoryPanel();
-        Add(performanceColumn, Section("Everyday performance"));
-        context.Width = 112;
-        Combo(effort, new[] { "low", "medium", "high", "xhigh", "max" }, width: 106);
+        Combo(effort, new[] { "low", "medium", "high", "xhigh", "max" }, width: 92);
         PairRow(performanceColumn, Field(thinking), Field("Effort", effort));
         Combo(gpu, new[] { "ALL", "64", "48", "32", "16", "0" }, true, 82);
-        PairRow(performanceColumn, Field("CPU", Num(threads, 1, 1024)), Field("GPU", gpu));
+        tips.SetToolTip(gpu, "Layers placed on the graphics card. ALL puts the whole model on the GPU; lower numbers move layers to the CPU and system RAM.");
+        tips.SetToolTip(threads, "CPU threads used for generation and prompt processing.");
+        PairRow(performanceColumn, Field("Threads", Num(threads, 1, 1024)), Field("GPU", gpu));
         PairRow(performanceColumn, Field("Batch", Num(batch, 1, 65536)), Field("UBatch", Num(ubatch, 1, 65536)));
-        Row(performanceColumn, "llama.cpp slots", Num(llamaParallel, 1, 128), "Maximum simultaneous requests for llama.cpp. Its context is shared across slots: increasing this number reduces context per request unless total context is increased. More slots can require more memory. Save and restart to apply.");
-        Row(performanceColumn, "PolyStrata / Basalt slots", Num(polyParallel, 1, 8), "Maximum simultaneous requests for PolyStrata or Basalt. Each slot uses memory; extra requests wait. Save and restart to apply.");
+        llamaSlotsRow = Row(performanceColumn, "Parallel slots", Num(llamaParallel, 1, 128), "Maximum simultaneous requests for llama.cpp. Its context is shared across slots: increasing this number reduces context per request unless total context is increased. More slots can require more memory. Save and restart to apply.", 132);
+        polySlotsRow = Row(performanceColumn, "Parallel slots", Num(polyParallel, 1, 8), "Maximum simultaneous requests for PolyStrata or Basalt. Each slot uses memory; extra requests wait. Save and restart to apply.", 132);
+        // Memory safety belongs with the memory settings, which also keeps both cards a similar height.
+        Row(memoryColumn, "Memory safety", memorySafetyField, null, 104);
+        Add(memoryColumn, customMemoryPanel);
+        Add(performanceColumn, Flow(flash));
         Add(performanceColumn, Flow(ramKv, Info("For llama.cpp only: keep the context (KV) cache in system RAM instead of GPU memory. This frees VRAM but uses more RAM and can slow inference, especially with long contexts. Memory estimates may not reflect this placement. Save and restart to apply.")));
-        Add(performanceColumn, Field(flash));
-        Add(performanceColumn, Flow(placement, Info("GPU offload and CPU placement share one setting. CPU placement is derived when the model layout is known; hybrid or incomplete metadata remains approximate or Unknown.")));
-        Row(performanceColumn, "Memory safety", memorySafetyField);
-        Add(performanceColumn, customMemoryPanel);
-        Add(page, contextHint);
-        Add(page, memory);
-        var advancedLink = new LinkLabel { Text = "Acceleration settings", AutoSize = true, Margin = new Padding(5, 7, 7, 3), TabStop = true };
-        advancedLink.LinkClicked += (_, _) => tabs.SelectedIndex = 1;
-        Add(page, Flow(
-            Button("Auto Optimize", async () => { if (Selected != null && info != null) { if (runtime.Active || runtime.ExistingServer) throw new InvalidOperationException("Stop the running server before Auto Optimize so its VRAM is not counted as unavailable."); CaptureProfile(); hardware = await Task.Run(Hardware.Detect); UpdateHardwareText(); bool repaired = engine.EnsureCompatibleProfile(Selected, info); MemoryEstimator.Optimize(Selected, info, hardware, backend); LoadProfile(); unsaved = true; notice.Text = (info.HasPle || info.Architecture.Equals("qwen4exp", StringComparison.OrdinalIgnoreCase)) && !info.UsesValidatedFlashNextPreset ? "This learned-table architecture has no validated optimization preset. Settings were retained; test a small context on a compatible runtime first." : repaired ? "Optimized values are ready. Flash-Next runtime and its verified local MTP head were repaired where needed; Save or Start to apply." : "Optimized values are ready to review; Save or Start to apply them."; UpdateStatus(); } }),
-            Button("Restore imported preset", () => { if (Selected?.KnownGood != null) { foreach (var kv in Selected.KnownGood) Selected.Options[kv.Key] = kv.Value?.DeepClone(); Selected.Acceleration = Selected.Options.B("MtpEnabled") ? "On" : "Off"; LoadProfile(); unsaved = true; notice.Text = "Imported preset restored in the editor; Save or Start to apply it."; UpdateStatus(); } }),
-            accelerationSummary,
-            advancedLink));
-        compatibilityToggle = Button("Show compatibility details", () => { compatibilityPanel.Visible = !compatibilityPanel.Visible; compatibilityToggle.Text = compatibilityPanel.Visible ? "Hide compatibility details" : "Show compatibility details"; });
-        Add(page, Flow(Section("Compatibility"), compatibilitySummary, compatibilityToggle));
+        Add(performanceColumn, LabelWithInfo(placement, "GPU offload and CPU placement share one setting. CPU placement is derived when the model layout is known; hybrid or incomplete metadata remains approximate or Unknown."));
+        var advancedLink = new LinkLabel { Text = "Speculative decoding settings", AutoSize = true, Margin = new Padding(0, 4, 0, 2), TabStop = true, UseMnemonic = false };
+        advancedLink.LinkClicked += (_, _) => tabs.SelectedTab = advancedPage;
+        Add(performanceColumn, Flow(accelerationSummary, advancedLink));
+
+        var autoOptimize = Button("Auto Optimize", async () => { if (Selected != null && info != null) { if (runtime.Active || runtime.ExistingServer) throw new InvalidOperationException("Stop the running server before Auto Optimize so its VRAM is not counted as unavailable."); CaptureProfile(); hardware = await Task.Run(Hardware.Detect); UpdateHardwareText(); bool repaired = engine.EnsureCompatibleProfile(Selected, info); MemoryEstimator.Optimize(Selected, info, hardware, backend); LoadProfile(); unsaved = true; notice.Text = (info.HasPle || info.Architecture.Equals("qwen4exp", StringComparison.OrdinalIgnoreCase)) && !info.UsesValidatedFlashNextPreset ? "This learned-table architecture has no validated optimization preset. Settings were retained; test a small context on a compatible runtime first." : repaired ? "Optimized values are ready. Flash-Next runtime and its verified local MTP head were repaired where needed; Save or Start to apply." : "Optimized values are ready to review; Save or Start to apply them."; UpdateStatus(); } });
+        tips.SetToolTip(autoOptimize, "Pick a context size and settings that fit this PC's free memory. Nothing is saved until you Save or Start.");
+        restorePreset = Button("Restore imported preset", () => { if (Selected?.KnownGood != null) { foreach (var kv in Selected.KnownGood) Selected.Options[kv.Key] = kv.Value?.DeepClone(); Selected.Acceleration = Selected.Options.B("MtpEnabled") ? "On" : "Off"; LoadProfile(); unsaved = true; notice.Text = "Imported preset restored in the editor; Save or Start to apply it."; UpdateStatus(); } });
+        var memoryActions = new FlowLayoutPanel { AutoSize = true, AutoSizeMode = AutoSizeMode.GrowAndShrink, WrapContents = false, Margin = Padding.Empty };
+        memoryActions.Controls.AddRange(new Control[] { restorePreset, autoOptimize });
+        autoOptimize.Margin = new Padding(0, 0, 0, 0);
+        restorePreset.Margin = new Padding(0, 0, 8, 0);
+        var memoryCard = Card(page, "Memory fit", action: memoryActions);
+        memoryFit.Font = new Font("Segoe UI Semibold", 10f);
+        memoryFit.Margin = new Padding(0, 0, 0, 6);
+        Add(memoryCard, memoryFit);
+        var bars = HRow(new Padding(0, 0, 0, 4));
+        vramBar.Margin = new Padding(0, 2, 12, 2);
+        ramBar.Margin = new Padding(12, 2, 0, 2);
+        bars.Add(vramBar, Fit.Fill);
+        bars.Add(ramBar, Fit.Fill);
+        Add(memoryCard, bars);
+        Add(memoryCard, memory);
+
+        compatibilityToggle = Button("Show details", () => { compatibilityPanel.Visible = !compatibilityPanel.Visible; compatibilityToggle.Text = compatibilityPanel.Visible ? "Hide details" : "Show details"; });
+        var compatibilityCard = Card(page, "Compatibility", action: compatibilityToggle);
+        Add(compatibilityCard, compatibilitySummary);
         compatibilityPanel.Controls.Add(compatibility);
         compatibilityPanel.Visible = false;
-        Add(page, compatibilityPanel);
-        page.AllowDrop = true;
-        page.DragEnter += (_, e) => { if (e.Data?.GetDataPresent(DataFormats.FileDrop) == true) e.Effect = DragDropEffects.Copy; };
-        page.DragDrop += async (_, e) => { if (e.Data?.GetData(DataFormats.FileDrop) is string[] paths) await Run(async () => { foreach (var path in paths.Where(x => x.EndsWith(".gguf", StringComparison.OrdinalIgnoreCase))) await AddModel(path); }); };
+        Add(compatibilityCard, compatibilityPanel);
+    }
+    void BuildEngines()
+    {
+        var addEngine = Button("Add engine…", () => AddEngine(null));
+        ((ThemedButton)addEngine).Kind = ButtonKind.Primary;
+        var page = Page("Engines", "Engines run your models. llama.cpp is built in; add Basalt, PolyStrata or your own llama.cpp build when you need them.", out enginesPage, addEngine);
+
+        var llamaCard = Card(page, "llama.cpp", "Built in. Runs any GGUF model on NVIDIA graphics (CUDA), any graphics card (Vulkan) or the processor (CPU).", badge: Badge("Built-in", Tone.Accent));
+        Add(llamaCard, version);
+        Row(llamaCard, "Graphics backend", Combo(backendChoice, new[] { "Auto", "CUDA", "Vulkan", "CPU" }, width: 150), "Auto picks CUDA on NVIDIA cards whose driver supports the bundled runtime, Vulkan on other graphics cards, and the CPU otherwise. Graphics drivers come from your card's maker.", 150);
+        installUpdateButton = Button("Download and install update…", InstallOnlineUpdate);
+        installUpdateButton.Enabled = false;
+        releaseNotesButton = Button("Release notes", () =>
+        {
+            if (checkedEngineUpdate != null)
+                Process.Start(new ProcessStartInfo(checkedEngineUpdate.Release.HtmlUrl) { UseShellExecute = true });
+        });
+        releaseNotesButton.Enabled = false;
+        Add(llamaCard, Flow(Button("Check for updates", CheckForUpdates), releaseNotesButton, installUpdateButton));
+        Add(llamaCard, updateStatus);
+        Add(llamaCard, autoCheck);
+        autoCheck.CheckedChanged += (_, _) => { if (!loading) { store.Value.CheckUpdatesOnOpen = autoCheck.Checked; store.Save(); } };
+        Add(llamaCard, Flow(
+            Button("Install offline bundle…", async () => { if (runtime.Active || runtime.ExistingServer) throw new InvalidOperationException("Stop the server before staging an engine."); using var d = new FolderBrowserDialog { Description = "Select a trusted engine bundle with manifest.json and cpu/cuda/vulkan subfolders" }; if (d.ShowDialog(this) == DialogResult.OK) { await engine.Stage(d.SelectedPath, backend); probe = await engine.Inspect(backend, Selected); version.Text = VersionText(); updateStatus.Text = "Engine probes passed. Previous engine retained. Start a model to verify inference; use Roll back engine if it fails."; } }),
+            Button("Roll back engine", async () => { if (runtime.Active || runtime.ExistingServer) throw new InvalidOperationException("Stop the server before rollback."); await engine.Rollback(backend); probe = await engine.Inspect(backend, Selected); version.Text = VersionText(); updateStatus.Text = "Previous engine restored."; })));
+        Add(llamaCard, Secondary("Updates come from the official llama.cpp Windows builds on GitHub, and installing always takes a separate click. Files are SHA-256 checked and tested before they become active, and the previous engine stays available for rollback. Your models and settings are not changed."));
+
+        var basaltCard = Card(page, "Basalt", "A separate engine built for NVIDIA RTX 50-series (Blackwell) graphics cards, such as the RTX 5070, 5080 and 5090. It runs Qwen3.8 Flash-Next and Qwen4 from a converted .basalt model pack and does not run on older GPUs or other brands.", badge: Badge("RTX 50-series only", Tone.Caution));
+        basaltStatus.Font = new Font("Segoe UI Semibold", 9.5f);
+        Add(basaltCard, basaltStatus);
+        basaltRoot.AccessibleName = "Basalt folder";
+        Row(basaltCard, "Basalt folder", PathField(basaltRoot, Button("Choose…", () => { using var d = new FolderBrowserDialog { InitialDirectory = Directory.Exists(basaltRoot.Text) ? basaltRoot.Text : @"C:\" }; if (d.ShowDialog(this) == DialogResult.OK) { basaltRoot.Text = store.Value.BasaltRoot = d.SelectedPath; store.Save(); RefreshEngineStatus(); RefreshEstimates(); } })), null, 150);
+        getBasalt = LinkButton("Get Basalt ↗", EngineDialog.BasaltUrl);
+        ((ThemedButton)getBasalt).Kind = ButtonKind.Primary;
+        basaltDownload = Button("Download update ↗", () => Process.Start(new ProcessStartInfo(basaltRelease?.Url ?? EngineDialog.BasaltUrl + "/releases/latest") { UseShellExecute = true }));
+        ((ThemedButton)basaltDownload).Kind = ButtonKind.Primary;
+        basaltDownload.Visible = false;
+        tips.SetToolTip(basaltDownload, "Opens the release on GitHub. The launcher never replaces Basalt's files itself, so a custom or hotfixed build is left exactly as it is. Stop the server before installing a new Basalt.");
+        Add(basaltCard, Flow(basaltVersion, Button("Check for update", async () => await Run(CheckBasaltUpdate)), basaltDownload, getBasalt, LinkButton("How to convert a model ↗", EngineDialog.BasaltConvertUrl)));
+        Add(basaltCard, Secondary("To use it: install Basalt with its Python environment and CUDA 13 libraries, convert your Flash-Next GGUF to a .basalt pack, then on the Model page choose Basalt as the engine and pick the pack."));
+
+        var polyCard = Card(page, "PolyStrata", "An experimental engine for large mixture-of-experts models such as Qwen3.8 Flash-Next. It is installed separately and only runs the models it supports; others stay on llama.cpp.", badge: Badge("Experimental", Tone.Neutral));
+        Add(polyCard, Flow(showPoly, Info("When enabled, PolyStrata appears in the Engine list on the Model page for the MoE models it supports. It serves the same API on the same port, bound to this PC only. Install it and run its setup for the model first; the launcher starts, checks and stops its server.")));
+        Add(polyCard, polyStatus);
+        polyRoot.AccessibleName = "PolyStrata folder";
+        Row(polyCard, "PolyStrata folder", PathField(polyRoot, Button("Choose…", () => { using var d = new FolderBrowserDialog { InitialDirectory = Directory.Exists(polyRoot.Text) ? polyRoot.Text : @"C:\" }; if (d.ShowDialog(this) == DialogResult.OK) { polyRoot.Text = d.SelectedPath; store.Value.PolyStrataRoot = d.SelectedPath; store.Save(); notice.Text = PolyStrata.InstallProblem(d.SelectedPath) ?? $"PolyStrata found with {PolyStrata.Configs(d.SelectedPath).Count()} installed model config(s)."; RefreshEngineStatus(); } })), null, 150);
+        Add(polyCard, Flow(polyVersion,
+            Button("Check for update", async () => await Run(async () =>
+            {
+                string installed = await PolyStrata.InstalledVersion(store.Value.PolyStrataRoot), latest = await PolyStrata.LatestRelease();
+                polyVersion.Text = $"PolyStrata version: {installed} · latest release {latest}";
+                notice.Text = installed == latest ? "PolyStrata is up to date." : $"PolyStrata {latest} is available. Stop the server, then choose Update.";
+            })),
+            Button("Update", async () => await Run(async () =>
+            {
+                if (runtime.Active || runtime.ExistingServer)
+                    throw new InvalidOperationException("Stop the server before updating PolyStrata.");
+                string latest = await PolyStrata.LatestRelease(), installed = await PolyStrata.InstalledVersion(store.Value.PolyStrataRoot);
+                if (installed == latest) { notice.Text = $"PolyStrata {latest} is already installed."; return; }
+                if (MessageBox.Show(this, $"Update PolyStrata from {installed} to {latest}? The launcher checks out that release and runs PolyStrata's own updater (engine, Python packages, model settings). Model files are not changed; Roll back returns to {installed}.", "Update PolyStrata", MessageBoxButtons.YesNo, MessageBoxIcon.Information) != DialogResult.Yes)
+                    return;
+                notice.Text = $"Updating PolyStrata to {latest}… this can take several minutes.";
+                await PolyStrata.Update(store.Value.PolyStrataRoot, latest, line => runtime.AppendExternalLog("PolyStrata update", line));
+                polyVersion.Text = $"PolyStrata version: {latest}";
+                notice.Text = $"PolyStrata updated to {latest}. Start a PolyStrata model to confirm it; Roll back returns to {installed}.";
+            })),
+            Button("Roll back", async () => await Run(async () =>
+            {
+                if (runtime.Active || runtime.ExistingServer)
+                    throw new InvalidOperationException("Stop the server before rolling back PolyStrata.");
+                string previous = await PolyStrata.Rollback(store.Value.PolyStrataRoot, line => runtime.AppendExternalLog("PolyStrata rollback", line));
+                polyVersion.Text = $"PolyStrata version: {previous}";
+                notice.Text = $"PolyStrata rolled back to {previous}.";
+            })),
+            getPoly = LinkButton("Get PolyStrata ↗", EngineDialog.PolyStrataUrl)));
+
+        var customCard = Card(page, "Custom engines", "Your own llama.cpp builds, for example a newer release or a build for a specific GPU. Each one is a folder that contains llama-server.exe, and it then appears in every model's Engine list.", action: Button("Add custom engine…", () => AddEngine("Custom")));
+        Add(customCard, customEngineList);
+
+        turboCard = Card(page, "TurboQuant runtime", "A pinned llama.cpp fork with a compressed KV cache, used for Qwen3.8 Flash-Next. Shown only when this release includes it.", badge: Badge("Experimental", Tone.Caution));
+        Add(turboCard, Flow(showTurbo, Info("Enables the per-model TurboQuant controls on the Model page. TurboQuant uses a pinned experimental native CUDA runtime to compress K/V cache memory. It never modifies model weights. Turning this switch off requires resolving any model that still has TurboQuant enabled.")));
+
+        var pcCard = Card(page, "This PC", "Shared system memory is not counted as dedicated graphics memory.");
+        var hardwareDetails = Secondary("Detecting adapters…");
+        hardwareText.Tag = hardwareDetails;
+        Add(pcCard, hardwareDetails);
+        backendChoice.SelectedIndexChanged += async (_, _) => { if (!loading) await Run(async () => { if (runtime.Active) throw new InvalidOperationException("Stop the server before changing backend."); store.Value.Backend = backendChoice.Text; backend = await engine.Resolve(store.Value.Backend, hardware, Selected); UpdateHardwareText(); probe = await engine.Inspect(backend, Selected); version.Text = VersionText(); store.Save(); RefreshEstimates(); }); };
+        runtimeChoice.SelectedIndexChanged += async (_, _) => { if (!loading) await Run(ChangeRuntime); };
+    }
+    void BuildAdvanced()
+    {
+        var page = Page("Advanced", "Fine-tuning for the selected model. The defaults work well; change these only when you know you need to.", out advancedPage);
+        var speculative = Card(page, "Speculative decoding", "Generates text faster by drafting several tokens ahead and checking them in one pass. Output quality is unchanged.");
+        Combo(acceleration, new[] { "Auto", "Off", "On", "Force MTP (Experimental)" }, width: 240);
+        Row(speculative, "MTP", acceleration, "MTP uses a learned multi-token prediction head. Auto enables it only when compatible embedded tensors or a selected draft-head file are confirmed. On requires support. Force is an explicit unsupported experiment. MTP is independent of N-gram and both can be active together.", 170);
+        var mtpStack = VStack();
+        Row(mtpStack, "MTP draft tokens", Num(draft, 1, 16), null, 170);
+        draftPMin.DecimalPlaces = 2;
+        draftPMin.Increment = 0.05m;
+        draftPMin.Minimum = 0;
+        draftPMin.Maximum = 1;
+        draftPMin.Width = 90;
+        Row(mtpStack, "MTP confidence", draftPMin, "The draft head stops proposing tokens below this confidence. 0.75 is the quality-first value recommended for this head; lowering it may draft more tokens but can reduce acceptance or speed.", 170);
+        Add(mtpStack, Flow(draftSampling, Info("Verifies drafted tokens by rejection sampling instead of an exact match. Output follows the same distribution as without MTP, and more drafted tokens are accepted at temperatures above 0. Requires an engine that offers --spec-draft-sampling (the bundled engine from build 12017; not the TurboQuant / Flash-Next runtime).")));
+        Row(mtpStack, "Draft-head file", PathField(draftModel, Button("Browse…", () => BrowseFile(draftModel, "GGUF MTP draft head|*.gguf")), Button("Clear", () => draftModel.Clear())), "Select a small GGUF MTP head made for this exact base model, or a DFlash 2 drafter for it (its GGUF architecture is dflash), which runs as llama.cpp's draft-dflash and drafts a whole block per pass; for DFlash 2, 7 draft tokens and N-gram on are the measured best on the 27B. The launcher's learned PLE metadata is separate from speculative MTP and is not treated as a draft head.", 170);
+        mtpPanel.Controls.Add(mtpStack);
+        Add(speculative, mtpPanel);
+        var ngramStack = VStack();
+        Row(ngramStack, "N-gram", Combo(ngram, new[] { "Off", "ngram-simple", "ngram-map-k", "ngram-map-k4v", "ngram-mod", "ngram-cache" }, width: 190), "N-gram speculation predicts from repeated prompt/output patterns without a learned draft model. It is independent of MTP. When both are enabled the launcher emits one combined speculative pipeline and the runtime reports each implementation's activity. This control does not enable or disable a model's learned PLE embedding table; that table is part of the model architecture.", 170);
+        ngramPanel.Controls.Add(ngramStack);
+        Add(speculative, ngramPanel);
+
+        var sampling = Card(page, "Sampling");
+        temperature.DecimalPlaces = 2;
+        temperature.Increment = 0.05m;
+        temperature.Minimum = 0;
+        temperature.Maximum = 2;
+        temperature.Width = 100;
+        temperature.AccessibleName = "Temperature";
+        Row(sampling, "Temperature", Flow(temperature, Button("Use Qwen default", () => { temperature.Value = thinking.Checked ? 1.00m : 0.70m; Changed(); })), "Controls response variety. Lower values are more predictable; higher values are more varied. Saved per model. Qwen models are tuned for 0.70 with thinking off and 1.00 with thinking on.", 170);
+
+        var moe = Card(page, "Mixture-of-experts placement", "For large MoE models like Qwen3.8 Flash-Next on llama.cpp: decide which expert layers live in system RAM and which on the graphics card.");
+        moeCard = moe;
+        Add(moe, Flow(cpuMoe, Info("Hybrid placement permanently keeps the selected number of early expert layers in RAM and places the remaining expert layers on CUDA. Unlike a dynamic expert cache, permanent offload also reduces RAM traffic while processing large prompts.")));
+        Row(moe, "CPU MoE layers", Num(cpuMoeLayers, 0, 256), "Flash-Next has 48 layers. On a 32 GB graphics card with 96 GB of RAM, 36 is a good starting point: 36 expert layers stay in RAM and 12 stay on the GPU. Lower values use more graphics memory; 0 keeps every expert layer on the CPU.", 170);
+        Add(moe, Flow(moeCache, Info("The dynamic cache can improve short-token generation, but large prompt batches bypass it. Leave it off when you use permanent expert-layer offload, so graphics memory goes to that instead.")));
+        Row(moe, "RAM working set GiB", Num(workingSetLimit, 0, 1024), "Hard ceiling for this server's resident Windows working set. On a 96 GB PC, 65 GiB leaves roughly 12–17 GiB for Windows and other apps while clean GGUF pages are evicted back to their SSD mapping. Zero disables the ceiling.", 170);
+
+        var overrides = Card(page, "Specialist overrides", "Leave these empty unless a model needs them.");
+        Row(overrides, "Vision projector", PathField(projector, Button("Browse…", () => BrowseFile(projector, "GGUF|*.gguf")), Button("Clear", () => projector.Clear())), "An mmproj GGUF that lets a vision model read images. Pick the one made for this exact model.", 170);
+        Row(overrides, "Chat template file", PathField(template, Button("Browse…", () => BrowseFile(template, "Jinja template|*.jinja;*.jinja2|All files|*.*")), Button("Use embedded", () => template.Clear())), "Replaces the chat template stored in the GGUF. Leave empty to use the model's own template.", 170);
+        Row(overrides, "Custom arguments", custom, "Advanced: numeric --seed, --temp, --top-p, --top-k, --min-p, --repeat-penalty, --presence-penalty and --frequency-penalty are accepted. Managed flags and duplicates are rejected, including sampling already managed by imported Qwen profiles.", 170);
     }
     void BuildNetwork()
     {
-        var page = Page("Network");
-        Add(page, Section("Local API & LAN"));
-        Add(page, lan);
-        Row(page, "Server port", Num(port, 1024, 65535));
-        Row(page, "API key", key);
-        Add(page, network);
-        Add(page, Flow(Button("Copy local URL", () => { RequireLiveConnection(); Clipboard.SetText($"http://127.0.0.1:{store.Value.Port}/v1"); }), Button("Copy LAN URL", () => { RequireLiveConnection(); if (!store.Value.Lan) throw new InvalidOperationException("LAN access is disabled on the running server."); Clipboard.SetText($"http://{Integration.LanAddress()}:{store.Value.Port}/v1"); }), Button("Copy API key", () => { RequireLiveConnection(); Clipboard.SetText(store.Value.ApiKey); }), Button("Copy model ID", () => { RequireLiveConnection(); Clipboard.SetText(runtime.LiveModelId); })));
-        Add(page, Flow(Button("Regenerate key", () => { if (runtime.Active) throw new InvalidOperationException("Stop the server before changing its API key."); store.Value.ApiKey = Settings.NewKey(); key.Text = store.Value.ApiKey; store.Save(); notice.Text = "New key saved. Update API clients; imported Qwen integration can be synchronized below."; }), Button("Apply / repair LAN firewall", async () => { Save(); if (!store.Value.Lan) throw new InvalidOperationException("Enable LAN before applying a firewall rule."); await Integration.Firewall(engine.Executable(backend, Selected), store.Value.Port); notice.Text = "LocalSubnet-only firewall rule applied."; })));
-        Add(page, Label("LAN binds 0.0.0.0 when enabled. Apply / repair requests administrator access only to create the Windows Firewall rule. Local Qwen Code continues using 127.0.0.1. Restart the server to apply network changes."));
-        Add(page, Section("Model API on Tailscale"));
-        Add(page, Info("Share the model API privately with your Tailscale devices. Works with PolyStrata and llama.cpp; the existing server API key is required. Sharing stays on while the launcher is closed."));
-        Add(page, Flow(Button("Share / repair model API", async () => await Run(async () =>
+        var page = Page("Network", "Connect apps to your model: on this PC, from your local network, or from anywhere with Tailscale.", out networkPage);
+
+        var local = Card(page, "This PC", "Works out of the box. Apps on this computer connect to the local address with the API key below.");
+        localStatus.Font = new Font("Segoe UI Semibold", 9.75f);
+        Add(local, localStatus);
+        Row(local, "Server port", Num(port, 1024, 65535), null, 130);
+        var showKey = Button("Show", () => { });
+        showKey.Click += (_, _) => { key.UseSystemPasswordChar = !key.UseSystemPasswordChar; showKey.Text = key.UseSystemPasswordChar ? "Show" : "Hide"; };
+        Row(local, "API key", PathField(key, showKey, Button("Copy", () => Clipboard.SetText(store.Value.ApiKey))), "Apps send this key as \"Authorization: Bearer <key>\". Keep it private.", 130);
+        Add(local, Flow(Button("Copy local URL", () => { RequireLiveConnection(); Clipboard.SetText($"http://127.0.0.1:{store.Value.Port}/v1"); notice.Text = "Local URL copied."; }), Button("Copy model ID", () => { RequireLiveConnection(); Clipboard.SetText(runtime.LiveModelId); notice.Text = "Model ID copied."; }), Button("New key", () => { if (runtime.Active) throw new InvalidOperationException("Stop the server before changing its API key."); store.Value.ApiKey = Settings.NewKey(); key.Text = store.Value.ApiKey; store.Save(); notice.Text = "New key saved. Update the apps that use it."; })));
+        Add(local, network);
+
+        var lanCard = Card(page, "Local network (LAN)", "Lets phones, laptops and other devices on your home or office network use the model.");
+        lanStatus.Font = new Font("Segoe UI Semibold", 9.75f);
+        Add(lanCard, lanStatus);
+        Add(lanCard, lan);
+        Add(lanCard, Flow(Button("Copy LAN URL", () => { RequireLiveConnection(); if (!store.Value.Lan) throw new InvalidOperationException("LAN access is off on the running server. Turn it on, then Save and Restart."); Clipboard.SetText($"http://{Integration.LanAddress()}:{store.Value.Port}/v1"); notice.Text = "LAN URL copied."; }), Button("Repair firewall rule", async () => { Save(); if (!store.Value.Lan) throw new InvalidOperationException("Turn on local network access before applying a firewall rule."); await Integration.Firewall(engine.Executable(backend, Selected), store.Value.Port); notice.Text = "Firewall rule applied: only your local subnet can connect."; })));
+        Add(lanCard, Secondary("When on, the server listens on all network adapters and Windows asks once for administrator permission to add a firewall rule that only allows your local subnet. Save and Restart the model after switching. PolyStrata and Basalt always stay on this PC; use Tailscale to reach them from other devices."));
+
+        tailscaleShareRow = Flow(Button("Share model API", async () => await Run(async () =>
         {
             RequireLiveConnection();
             await ModelTailnet.Share(store.Value);
@@ -586,21 +893,37 @@ public sealed class MainForm : Form
             store.Save();
             var address = await Ollama.TailnetAddress();
             notice.Text = $"Model API shared: http://{address.Ip}:{store.Value.Port}/v1 (use the server API key).";
-        })), Button("Stop sharing model API", async () => await Run(async () =>
+            tailscaleStatus.Text = $"Shared on your tailnet: http://{address.Ip}:{store.Value.Port}/v1";
+            tailscaleStatus.ForeColor = positiveColor;
+        })), Button("Stop sharing", async () => await Run(async () =>
         {
             await ModelTailnet.Stop(store.Value.ModelTailscalePort > 0 ? store.Value.ModelTailscalePort : store.Value.Port);
             store.Value.ModelTailscale = false;
             store.Save();
             notice.Text = "Model API sharing stopped.";
-        }))));
-        Add(page, Section("Ollama API"));
-        Add(page, ollama);
-        Add(page, ollamaTailnet);
-        Add(page, ollamaRequireKey);
-        Row(page, "Ollama API key", ollamaKey);
-        Add(page, ollamaDebug);
-        Add(page, ollamaStatus);
-        Add(page, Flow(Button("Copy Ollama URL", () => Clipboard.SetText(Ollama.LocalUrl)), Button("Copy Tailscale URL", async () =>
+            RefreshTailscale();
+        })));
+        tips.SetToolTip(tailscaleShareRow.Controls[0], "Share (or repair) the model API on your tailnet. It keeps working while the launcher is closed.");
+        const string tailscaleHelp = "Tailscale is a free app that links your own devices into a private, encrypted network (a \"tailnet\"). Install it on this PC and on your phone or laptop and sign in to the same account. Then you can use this AI model when you're away from this computer: apps connect to this PC's Tailscale address instead of your home network. Nothing is opened to the public internet, and the server API key is still required. The download opens tailscale.com; after installing and signing in, come back here and choose Share model API.";
+        var tailscaleCard = Card(page, "Tailscale: use your model from anywhere", "Reach the model from your phone or laptop when you're away from this computer, privately, through your Tailscale network.", tailscaleHelp);
+        tailscaleStatus.Font = new Font("Segoe UI Semibold", 9.75f);
+        Add(tailscaleCard, tailscaleStatus);
+        var download = Button("Download Tailscale ↗", () => Process.Start(new ProcessStartInfo(TailscaleDownloadUrl) { UseShellExecute = true }));
+        ((ThemedButton)download).Kind = ButtonKind.Primary;
+        var installInfo = Info(tailscaleHelp);
+        installInfo.Margin = new Padding(2, 9, 2, 2);
+        tailscaleInstallRow = Flow(download, installInfo, Button("I've installed it", () => { RefreshTailscale(); if (!tailscaleInstalled) notice.Text = "Tailscale wasn't found yet. Finish the installer, sign in, then try again."; }));
+        Add(tailscaleCard, tailscaleInstallRow);
+        Add(tailscaleCard, tailscaleShareRow);
+
+        var ollamaCard = Card(page, "Ollama-compatible API", $"For apps that only speak Ollama's API. It runs on port {Ollama.Port} and answers with the loaded model; the server's own port and key stay as they are.");
+        Add(ollamaCard, ollama);
+        Add(ollamaCard, ollamaTailnet);
+        Add(ollamaCard, ollamaRequireKey);
+        Row(ollamaCard, "Ollama API key", ollamaKey, null, 130);
+        Add(ollamaCard, ollamaDebug);
+        Add(ollamaCard, ollamaStatus);
+        Add(ollamaCard, Flow(Button("Copy Ollama URL", () => Clipboard.SetText(Ollama.LocalUrl)), Button("Copy Tailscale URL", async () =>
         {
             if (!store.Value.OllamaEnabled || !store.Value.OllamaTailscale)
                 throw new InvalidOperationException("Turn on the Ollama API and Tailscale sharing first.");
@@ -608,16 +931,15 @@ public sealed class MainForm : Form
             if (tailnet.Problem != null)
                 throw new InvalidOperationException(tailnet.Problem);
             Clipboard.SetText(tailnet.Url);
-        }), Button("Open Ollama log", () => { string log = Ollama.LogFile(store.Root); if (!File.Exists(log)) throw new FileNotFoundException("The Ollama API has not written a log yet."); Process.Start(new ProcessStartInfo(log) { UseShellExecute = true }); })));
-        Add(page, Flow(Button("Copy Ollama key", () => { if (!store.Value.OllamaRequireKey) throw new InvalidOperationException("Turn on \"Require an API key\" first."); Clipboard.SetText(store.Value.OllamaApiKey); }), Button("New Ollama key", () =>
+        }), Button("Copy key", () => { if (!store.Value.OllamaRequireKey) throw new InvalidOperationException("Turn on \"Require an API key\" first."); Clipboard.SetText(store.Value.OllamaApiKey); }), Button("New key", () =>
         {
             if (!store.Value.OllamaRequireKey)
                 throw new InvalidOperationException("Turn on \"Require an API key\" first.");
             store.Value.OllamaApiKey = ollamaKey.Text = Ollama.NewKey();
             store.Save();
             notice.Text = "New Ollama API key saved and in effect now. Update the apps that use it.";
-        })));
-        Add(page, Label($"For apps that only accept Ollama. It has its own port, {Ollama.Port}, and answers with the loaded model through the server above, whose port, API and key stay as they are. It follows model, port and key changes by itself and keeps running while this window is closed. Tailscale sharing makes it reachable from your tailnet devices only, through Tailscale (no firewall change). Like Ollama it asks for no API key unless you require one; apps send it as \"Authorization: Bearer <key>\", or in a URL as http://ollama:<key>@host:{Ollama.Port}. Key changes apply at once, without a restart."));
+        }), Button("Open log", () => { string log = Ollama.LogFile(store.Root); if (!File.Exists(log)) throw new FileNotFoundException("The Ollama API has not written a log yet."); Process.Start(new ProcessStartInfo(log) { UseShellExecute = true }); })));
+        Add(ollamaCard, Secondary($"It follows model, port and key changes by itself, keeps running while this window is closed, and starts when you sign in to Windows. Tailscale sharing makes it reachable from your tailnet devices only (no firewall change). Like Ollama it asks for no key unless you require one; apps send it as \"Authorization: Bearer <key>\", or in a URL as http://ollama:<key>@host:{Ollama.Port}. Needs Python 3.9 or later."));
         ollamaRequireKey.CheckedChanged += (_, _) =>
         {
             if (ollamaSyncing)
@@ -642,9 +964,11 @@ public sealed class MainForm : Form
         ollama.CheckedChanged += async (_, _) => await SetOllama(ollama.Checked, store.Value.OllamaTailscale);
         ollamaQuick.CheckedChanged += async (_, _) => await SetOllama(ollamaQuick.Checked, store.Value.OllamaTailscale);
         ollamaTailnet.CheckedChanged += async (_, _) => await SetOllama(store.Value.OllamaEnabled || ollamaTailnet.Checked, ollamaTailnet.Checked);
-        ollamaTimer.Tick += async (_, _) => await RefreshOllama();
-        Add(page, Section("Existing Qwen Code integration"));
-        Add(page, Flow(Button("Sync Qwen Code settings", async () =>
+        ollamaTimer.Tick += async (_, _) => { RefreshTailscale(); await RefreshOllama(); };
+
+        var qwen = Card(page, "Qwen Code integration", "Shown because this PC has an imported Qwen launcher configuration. Import leaves Qwen Code files untouched; Sync runs the original launcher's integration for the selected imported profile.");
+        qwenCard = qwen;
+        Add(qwen, Flow(Button("Sync Qwen Code settings", async () =>
         {
             if (Selected == null)
                 return;
@@ -652,154 +976,305 @@ public sealed class MainForm : Form
             await Integration.SyncQwen(store, Selected, engine.Executable(backend, Selected), runtime.LiveModelId, runtime.LiveContext);
             notice.Text = "Qwen Code synchronization completed using the live model ID and context.";
         }), Button("Open Qwen Code", () => { if (!File.Exists(store.Value.LegacyDesktop)) throw new FileNotFoundException("No imported Qwen Code installation was found."); Process.Start(new ProcessStartInfo(store.Value.LegacyDesktop) { UseShellExecute = true }); })));
-        Add(page, Label("Import leaves Qwen Code files untouched. Sync invokes the original launcher's integration and compatibility repairs for the selected imported profile."));
     }
     void RequireLiveConnection()
     {
         if (Selected == null || unsaved || restartRequired || !(runtime.Active || runtime.ExistingServer)
             || runtime.LiveProfile != Selected || runtime.LiveModelId.Length == 0 || runtime.LiveContext is null)
-            throw new InvalidOperationException("Start or reconnect the selected server with these settings and verify its live model ID and context before copying or synchronizing Qwen Code connection details.");
-    }
-    void BuildAdvanced()
-    {
-        var page = Page("Advanced");
-        Add(page, Section("Speculative acceleration"));
-        Combo(acceleration, new[] { "Auto", "Off", "On", "Force MTP (Experimental)" }, width: 240);
-        Row(page, "MTP", acceleration, "MTP uses a learned multi-token prediction head. Auto enables it only when compatible embedded tensors or a selected draft-head file are confirmed. On requires support. Force is an explicit unsupported experiment. MTP is independent of N-gram and both can be active together.");
-        var mtpStack = new TableLayoutPanel { Dock = DockStyle.Top, AutoSize = true, ColumnCount = 1 };
-        Row(mtpStack, "MTP draft tokens", Num(draft, 1, 16));
-        draftPMin.DecimalPlaces = 2;
-        draftPMin.Increment = 0.05m;
-        draftPMin.Minimum = 0;
-        draftPMin.Maximum = 1;
-        draftPMin.Width = 82;
-        Row(mtpStack, "MTP confidence", draftPMin, "The draft head stops proposing tokens below this confidence. 0.75 is the quality-first value recommended for this head; lowering it may draft more tokens but can reduce acceptance or speed.");
-        Add(mtpStack, Flow(draftSampling, Info("Verifies drafted tokens by rejection sampling instead of an exact match. Output follows the same distribution as without MTP, and more drafted tokens are accepted at temperatures above 0. Requires an engine that offers --spec-draft-sampling (the bundled engine from build 12017; not the TurboQuant / Flash-Next runtime). Measured on the 27B NVFP4 with 3 draft tokens and confidence 0: 147 tok/s against 142 without it.")));
-        Row(mtpStack, "Draft-head file", draftModel, "Select a small GGUF MTP head made for this exact base model, or a DFlash 2 drafter for it (its GGUF architecture is dflash), which runs as llama.cpp's draft-dflash and drafts a whole block per pass; for DFlash 2, 7 draft tokens and N-gram on are the measured best on the 27B. The launcher's learned PLE metadata is separate from speculative MTP and is not treated as a draft head.");
-        Add(mtpStack, Flow(Button("Browse MTP head", () => BrowseFile(draftModel, "GGUF MTP draft head|*.gguf")), Button("Clear MTP head", () => draftModel.Clear())));
-        mtpPanel.Controls.Add(mtpStack);
-        Add(page, mtpPanel);
-        var ngramStack = new TableLayoutPanel { Dock = DockStyle.Top, AutoSize = true, ColumnCount = 1 };
-        Row(ngramStack, "N-gram", Combo(ngram, new[] { "Off", "ngram-simple", "ngram-map-k", "ngram-map-k4v", "ngram-mod", "ngram-cache" }, width: 190), "N-gram speculation predicts from repeated prompt/output patterns without a learned draft model. It is independent of MTP. When both are enabled the launcher emits one combined speculative pipeline and the runtime reports each implementation's activity. This control does not enable or disable a model's learned PLE embedding table; that table is part of the model architecture.");
-        ngramPanel.Controls.Add(ngramStack);
-        Add(page, ngramPanel);
-        Add(page, Section("Sampling"));
-        temperature.DecimalPlaces = 2;
-        temperature.Increment = 0.05m;
-        temperature.Minimum = 0;
-        temperature.Maximum = 2;
-        temperature.Width = 100;
-        temperature.AccessibleName = "Temperature";
-        Row(page, "Temperature", temperature, "Controls response variety. Lower values are more predictable; higher values are more varied. Saved per model and sent to Qwen Code. Qwen defaults use 0.70 with thinking off and 1.00 with thinking on; you can edit either value.");
-        Add(page, Flow(Button("Use Qwen temperature", () => { temperature.Value = thinking.Checked ? 1.00m : 0.70m; Changed(); })));
-        Add(page, Section("PolyStrata engine"));
-        Add(page, Flow(showPoly, Info("PolyStrata (github.com/VecSzn/PolyStrata) is an alternative engine for the large MoE models it implements, such as Qwen3.8-Flash-Next. When enabled it appears under Model runtime for those models only; dense models such as Qwen3.8-27B and NVFP4 files keep using llama.cpp. It serves the same API on the same port, bound to this PC only. Install it and run its setup for the model first; the launcher starts, checks and stops its server.")));
-        Row(page, "PolyStrata folder", polyRoot);
-        Add(page, Flow(polyVersion,
-            Button("Check PolyStrata update", async () => await Run(async () =>
-            {
-                string installed = await PolyStrata.InstalledVersion(store.Value.PolyStrataRoot), latest = await PolyStrata.LatestRelease();
-                polyVersion.Text = $"PolyStrata version: {installed} · latest release {latest}";
-                notice.Text = installed == latest ? "PolyStrata is up to date." : $"PolyStrata {latest} is available. Stop the server, then choose Update PolyStrata.";
-            })),
-            Button("Update PolyStrata", async () => await Run(async () =>
-            {
-                if (runtime.Active || runtime.ExistingServer)
-                    throw new InvalidOperationException("Stop the server before updating PolyStrata.");
-                string latest = await PolyStrata.LatestRelease(), installed = await PolyStrata.InstalledVersion(store.Value.PolyStrataRoot);
-                if (installed == latest) { notice.Text = $"PolyStrata {latest} is already installed."; return; }
-                if (MessageBox.Show(this, $"Update PolyStrata from {installed} to {latest}? The launcher checks out that release and runs PolyStrata's own updater (engine, Python packages, model settings). Model files are not changed; Roll back returns to {installed}.", "Update PolyStrata", MessageBoxButtons.YesNo, MessageBoxIcon.Information) != DialogResult.Yes)
-                    return;
-                notice.Text = $"Updating PolyStrata to {latest}… this can take several minutes.";
-                await PolyStrata.Update(store.Value.PolyStrataRoot, latest, line => runtime.AppendExternalLog("PolyStrata update", line));
-                polyVersion.Text = $"PolyStrata version: {latest}";
-                notice.Text = $"PolyStrata updated to {latest}. Start a PolyStrata model to confirm it; Roll back returns to {installed}.";
-            })),
-            Button("Roll back PolyStrata", async () => await Run(async () =>
-            {
-                if (runtime.Active || runtime.ExistingServer)
-                    throw new InvalidOperationException("Stop the server before rolling back PolyStrata.");
-                string previous = await PolyStrata.Rollback(store.Value.PolyStrataRoot, line => runtime.AppendExternalLog("PolyStrata rollback", line));
-                polyVersion.Text = $"PolyStrata version: {previous}";
-                notice.Text = $"PolyStrata rolled back to {previous}.";
-            }))));
-        Add(page, Flow(Button("Choose PolyStrata folder", () => { using var d = new FolderBrowserDialog { InitialDirectory = Directory.Exists(polyRoot.Text) ? polyRoot.Text : @"C:\" }; if (d.ShowDialog(this) == DialogResult.OK) { polyRoot.Text = d.SelectedPath; store.Value.PolyStrataRoot = d.SelectedPath; store.Save(); notice.Text = PolyStrata.InstallProblem(d.SelectedPath) ?? $"PolyStrata found with {PolyStrata.Configs(d.SelectedPath).Count()} installed model config(s)."; } })));
-        Add(page, Section("Experimental features"));
-        Add(page, Flow(showTurbo, Info("Enables the per-model TurboQuant controls on the Model page. TurboQuant uses a pinned experimental native CUDA runtime to compress K/V cache memory. It never modifies model weights. Turning this visibility switch off requires resolving any model that still has TurboQuant enabled.")));
-        Add(page, Section("Basalt engine"));
-        Add(page, Info("Basalt runs Qwen3.8 Flash-Next on a Blackwell GPU using a separate .basalt model pack. Choose a pack converted from this model with its image projector and MTP drafter."));
-        Row(page, "Basalt folder", basaltRoot);
-        Add(page, Flow(Button("Choose Basalt folder", () => { using var d = new FolderBrowserDialog { InitialDirectory = Directory.Exists(basaltRoot.Text) ? basaltRoot.Text : @"C:\AI" }; if (d.ShowDialog(this) == DialogResult.OK) { basaltRoot.Text = store.Value.BasaltRoot = d.SelectedPath; store.Save(); } })));
-        Row(page, "Basalt model pack", basaltPack);
-        Add(page, Flow(Button("Choose Basalt pack", () => { if (Selected == null) throw new InvalidOperationException("Select a model first."); using var d = new OpenFileDialog { Filter = "Basalt model pack|*.basalt", CheckFileExists = true }; if (d.ShowDialog(this) == DialogResult.OK) { basaltPack.Text = Selected.BasaltPack = d.FileName; store.Save(); notice.Text = "Basalt pack saved for this model."; } })));
-        Add(page, Section("Engine & hardware"));
-        Row(page, "Model runtime", Combo(runtimeChoice, new[] { "Bundled", "TurboQuant / Flash-Next (Experimental)" }, width: 300), "Runtime choice is saved per model. Bundled is the updatable upstream llama.cpp engine. The TurboQuant / Flash-Next runtime adds combined speculative decoding and native TurboQuant support. PolyStrata appears when enabled above, for the MoE models it supports.");
-        Add(page, runtimeSummary);
-        Row(page, "Backend", Combo(backendChoice, new[] { "Auto", "CUDA", "Vulkan", "CPU" }), "Auto probes available devices. NVIDIA uses CUDA when its driver supports the bundled runtime; other GPUs try Vulkan. CPU is the fallback. GPU drivers are provided by your hardware vendor.");
-        Add(page, Flow(cpuMoe, Info("For Flash-Next on a 32 GB GPU, hybrid placement permanently keeps the selected number of early expert layers in RAM and places the remaining expert layers on CUDA. Unlike a dynamic expert cache, permanent offload also reduces RAM traffic while processing large Qwen Code prompts.")));
-        Row(page, "CPU MoE layers", Num(cpuMoeLayers, 0, 256), "Flash-Next has 48 layers. The RTX 5090 / 96 GB optimized value is 36: 36 expert layers remain SSD-backed/RAM-resident and 12 stay permanently on the GPU. Lower values use more VRAM; 0 retains the legacy all-CPU placement.");
-        Add(page, Flow(moeCache, Info("The dynamic cache can improve short-token generation, but large prompt batches bypass it. Leave it off for the 96 GB Flash-Next profile so VRAM is used for permanent expert-layer offload instead.")));
-        Row(page, "RAM working set GiB", Num(workingSetLimit, 0, 1024), "Hard ceiling for this server's resident Windows working set. The Qwen-optimized value is 65 GiB, leaving roughly 12–17 GiB for Windows and other apps while clean GGUF pages are evicted back to their SSD mapping. Zero disables the ceiling.");
-        backendChoice.SelectedIndexChanged += async (_, _) => { if (!loading) await Run(async () => { if (runtime.Active) throw new InvalidOperationException("Stop the server before changing backend."); store.Value.Backend = backendChoice.Text; backend = await engine.Resolve(store.Value.Backend, hardware, Selected); UpdateHardwareText(); probe = await engine.Inspect(backend, Selected); store.Save(); RefreshEstimates(); }); };
-        runtimeChoice.SelectedIndexChanged += async (_, _) => { if (!loading) await Run(ChangeRuntime); };
-        Combo(defaultMemorySafety, MemoryPolicies.Names, width: 142);
-        Row(page, "New model safety", defaultMemorySafety);
-        tips.SetToolTip(defaultMemorySafety, "This is only the default for models added in the future. It never rewrites existing profiles.");
-        Add(page, Secondary("Full adapter details appear here; shared system memory is not counted as dedicated VRAM."));
-        var hardwareDetails = Secondary("Detecting adapters…");
-        hardwareText.Tag = hardwareDetails;
-        Add(page, hardwareDetails);
-        Add(page, Section("Specialist overrides"));
-        Row(page, "Vision projector", projector);
-        Add(page, Flow(Button("Browse projector", () => BrowseFile(projector, "GGUF|*.gguf")), Button("Clear projector", () => projector.Clear())));
-        Row(page, "Chat template file", template);
-        Add(page, Flow(Button("Browse template", () => BrowseFile(template, "Jinja template|*.jinja;*.jinja2|All files|*.*")), Button("Use embedded template", () => template.Clear())));
-        Row(page, "Custom arguments", custom, "Advanced: numeric --seed, --temp, --top-p, --top-k, --min-p, --repeat-penalty, --presence-penalty and --frequency-penalty are accepted. Managed flags and duplicates are rejected, including sampling already managed by imported Qwen profiles.");
-        Add(page, Section("Profiles & files"));
-        Row(page, "Default models folder", modelFolder);
-        Add(page, Flow(Button("Choose folder", () => { using var d = new FolderBrowserDialog { InitialDirectory = store.Value.ModelsDirectory }; if (d.ShowDialog(this) == DialogResult.OK) { modelFolder.Text = d.SelectedPath; Save(); } }), Button("Import Qwen schema 3", async () => { if (runtime.Active) throw new InvalidOperationException("Stop the server before importing profiles."); using var d = new OpenFileDialog { Filter = "Qwen launcher configuration|*.json" }; if (d.ShowDialog(this) == DialogResult.OK) { store.Import(d.FileName); await ReloadModels(); } })));
+            throw new InvalidOperationException("Start the selected model with these settings first. The copied details come from the running server, so they always match what apps will connect to.");
     }
     void BuildDiagnostics()
     {
-        var page = new TabPage("Diagnostics") { Padding = new Padding(10) };
-        tabs.TabPages.Add(page);
-        var layout = new TableLayoutPanel { Dock = DockStyle.Fill, ColumnCount = 1, RowCount = 3 };
+        logsPage = new Panel { Text = "Logs", AccessibleName = "Logs", AccessibleRole = AccessibleRole.PropertyPage, Padding = Padding.Empty };
+        tabs.AddPage(logsPage);
+        var layout = new TableLayoutPanel { Dock = DockStyle.Fill, ColumnCount = 1, RowCount = 3, Padding = new Padding(26, 20, 22, 16) };
         layout.RowStyles.Add(new(SizeType.AutoSize));
         layout.RowStyles.Add(new(SizeType.AutoSize));
         layout.RowStyles.Add(new(SizeType.Percent, 100));
-        page.Controls.Add(layout);
+        logsPage.Controls.Add(layout);
         logs.Font = new Font("Cascadia Mono", 9f);
-        layout.Controls.Add(Section("Runtime logs"), 0, 0);
-        layout.Controls.Add(Flow(Button("Copy report", () => Clipboard.SetText(Report())), Button("Save report", () => { using var d = new SaveFileDialog { Filter = "Diagnostic report|*.json", FileName = "launcher-diagnostics.json" }; if (d.ShowDialog(this) == DialogResult.OK) File.WriteAllText(d.FileName, Report()); }), Info("Reports exclude runtime output, API keys, paths, model names and conversations. Logs here are local and may include engine metadata. Review before sharing.")), 0, 1);
-        layout.Controls.Add(logs, 0, 2);
+        layout.Controls.Add(PageHeader("Logs", "Live output from the engine. Useful when a model doesn't start.", null), 0, 0);
+        layout.Controls.Add(Flow(Button("Copy report", () => { Clipboard.SetText(Report()); notice.Text = "Diagnostic report copied."; }), Button("Save report…", () => { using var d = new SaveFileDialog { Filter = "Diagnostic report|*.json", FileName = "launcher-diagnostics.json" }; if (d.ShowDialog(this) == DialogResult.OK) File.WriteAllText(d.FileName, Report()); }), Button("Open logs folder", () => Process.Start(new ProcessStartInfo(Path.Combine(store.Root, "logs")) { UseShellExecute = true })), Info("Reports exclude runtime output, API keys, paths, model names and conversations. Logs here are local and may include engine metadata. Review before sharing.")), 0, 1);
+        var logCard = new CardPanel { Dock = DockStyle.Fill, Padding = new Padding(12, 10, 6, 10), Margin = new Padding(0, 6, 0, 0), AutoSize = false };
+        logCard.Add(logs, Fit.Fill, fillHeight: true);
+        layout.Controls.Add(logCard, 0, 2);
     }
-    void BuildAbout()
+    void BuildSettings()
     {
-        var page = Page("About / Updates");
-        Add(page, Section("llama.cpp Launcher"));
-        Add(page, version);
-        Add(page, autoCheck);
-        autoCheck.CheckedChanged += (_, _) => { if (!loading) { store.Value.CheckUpdatesOnOpen = autoCheck.Checked; store.Save(); } };
-        installUpdateButton = Button("Download and install update…", InstallOnlineUpdate);
-        installUpdateButton.Enabled = false;
-        releaseNotesButton = Button("View release notes", () =>
+        var page = Page("Settings", "Appearance, defaults for new models, and information about this app.", out settingsPage);
+        var appearance = Card(page, "Appearance");
+        Row(appearance, "Theme", Combo(theme, new[] { "Dark", "Light", "System" }, width: 140), null, 170);
+        theme.AccessibleName = "Theme";
+
+        var defaults = Card(page, "New models", "Used when you add a model. Existing models keep their own settings.");
+        Row(defaults, "Models folder", PathField(modelFolder, Button("Choose…", () => { using var d = new FolderBrowserDialog { InitialDirectory = store.Value.ModelsDirectory }; if (d.ShowDialog(this) == DialogResult.OK) { modelFolder.Text = d.SelectedPath; Save(); } })), "Where Add model… opens. Models can live anywhere; nothing is copied or moved.", 170);
+        Combo(defaultEngine, new[] { EngineManager.BundledRuntime }, width: 260);
+        defaultEngine.DisplayText = EngineName;
+        Row(defaults, "Engine", defaultEngine, "The engine new models start with: the built-in llama.cpp or one of your custom llama.cpp builds. Basalt and PolyStrata need per-model setup, so choose them on the Model page.", 170);
+        Combo(defaultMemorySafety, MemoryPolicies.Names, width: 142);
+        Row(defaults, "Memory safety", defaultMemorySafety, "Balanced asks before a launch that likely won't fit in memory. Strict blocks it, Relaxed keeps a smaller reserve, and Off never checks. This only sets the default for models added later.", 170);
+        tips.SetToolTip(defaultMemorySafety, "This is only the default for models added in the future. It never rewrites existing profiles.");
+
+        var setup = Card(page, "Setup");
+        Add(setup, Flow(Button("Run first-time setup again…", () => _ = Run(() => RunEngineSetup(true, null))), Button("Import Qwen launcher profiles…", async () => { if (runtime.Active) throw new InvalidOperationException("Stop the server before importing profiles."); using var d = new OpenFileDialog { Filter = "Qwen launcher configuration (schema 3)|*.json" }; if (d.ShowDialog(this) == DialogResult.OK) { store.Import(d.FileName); await ReloadModels(); } })));
+
+        var about = Card(page, "About");
+        var name = Label($"llama.cpp Launcher {AppVersion}");
+        name.Font = new Font("Segoe UI Semibold", 10f);
+        Add(about, name);
+        Add(about, Secondary("A Windows launcher for local GGUF models. Not affiliated with the llama.cpp project. Models and settings stay on this PC; nothing is sent anywhere unless you share it."));
+        Add(about, Flow(Button("Third-party licenses", () => { var path = Path.Combine(AppContext.BaseDirectory, "licenses", "THIRD-PARTY-NOTICES.txt"); if (File.Exists(path)) Process.Start(new ProcessStartInfo(path) { UseShellExecute = true }); }), Button("Create desktop shortcut", () => { Integration.DesktopShortcut(); notice.Text = "Desktop shortcut created."; }), Button("Open settings folder", () => Process.Start(new ProcessStartInfo(store.Root) { UseShellExecute = true }))));
+    }
+    // Friendly names for engine IDs. Profiles store the ID; lists show these names.
+    string EngineName(string id) => id switch
+    {
+        EngineManager.BundledRuntime => "llama.cpp (built-in)",
+        EngineManager.FlashNextRuntime => "llama.cpp TurboQuant fork (experimental)",
+        PolyStrata.Runtime => "PolyStrata (experimental)",
+        Basalt.Runtime => "Basalt (NVIDIA RTX 50-series)",
+        _ when CustomEngine.IsCustom(id) => CustomEngine.NameOf(id) + " (custom llama.cpp)",
+        _ => id
+    };
+    void RefreshLogs()
+    {
+        var current = runtime.LogText;
+        if (logs.Text != current)
         {
-            if (checkedEngineUpdate != null)
-                Process.Start(new ProcessStartInfo(checkedEngineUpdate.Release.HtmlUrl) { UseShellExecute = true });
-        });
-        releaseNotesButton.Enabled = false;
-        Add(page, Flow(Button("Check for updates", CheckForUpdates), releaseNotesButton, installUpdateButton,
-            Button("Install engine bundle…", async () => { if (runtime.Active || runtime.ExistingServer) throw new InvalidOperationException("Stop the server before staging an engine."); using var d = new FolderBrowserDialog { Description = "Select a trusted engine bundle with manifest.json and cpu/cuda/vulkan subfolders" }; if (d.ShowDialog(this) == DialogResult.OK) { await engine.Stage(d.SelectedPath, backend); probe = await engine.Inspect(backend, Selected); version.Text = VersionText(); updateStatus.Text = "Engine probes passed. Previous engine retained. Start a model to verify inference; use Roll Back engine if it fails."; } }),
-            Button("Roll back engine", async () => { if (runtime.Active || runtime.ExistingServer) throw new InvalidOperationException("Stop the server before rollback."); await engine.Rollback(backend); probe = await engine.Inspect(backend, Selected); version.Text = VersionText(); updateStatus.Text = "Previous engine restored."; })));
-        Add(page, updateStatus);
-        Add(page, Label("The Updates button checks the official llama.cpp Windows x64 builds. Download and installation always require a separate click. The CPU, CUDA and Vulkan files are SHA-256 checked, staged separately, and probed before they become active; the previous engine stays available for rollback. Model files and profile settings are preserved. The experimental TurboQuant / Flash-Next runtime is separate and is not replaced by this update."));
-        Add(page, Flow(Button("Third-party licenses", () => { var path = Path.Combine(AppContext.BaseDirectory, "licenses", "THIRD-PARTY-NOTICES.txt"); if (File.Exists(path)) Process.Start(new ProcessStartInfo(path) { UseShellExecute = true }); }), Button("Create desktop shortcut", () => { Integration.DesktopShortcut(); notice.Text = "Desktop shortcut created."; }), Button("Open settings folder", () => Process.Start(new ProcessStartInfo(store.Root) { UseShellExecute = true }))));
-        tabs.SelectedIndexChanged += async (_, _) => { if (tabs.SelectedIndex == 4 && store.Value.CheckUpdatesOnOpen && !suppressAutoUpdateCheck) await CheckForUpdates(); };
+            logs.Text = current;
+            logs.SelectionStart = logs.TextLength;
+            logs.ScrollToCaret();
+        }
+    }
+    // Tailscale installs to Program Files or PATH; the download button disappears once it is found.
+    void RefreshTailscale()
+    {
+        bool installed = Ollama.Tailscale() != null;
+        tailscaleInstalled = installed;
+        tailscaleInstallRow.Visible = !installed;
+        tailscaleShareRow.Visible = installed;
+        ollamaTailnet.Enabled = installed || ollamaTailnet.Checked;
+        if (!installed)
+        {
+            tailscaleStatus.Text = "Tailscale isn't installed on this PC yet.";
+            tailscaleStatus.ForeColor = secondaryColor;
+        }
+        else if (store.Value.ModelTailscale)
+        {
+            if (!tailscaleStatus.Text.StartsWith("Shared on your tailnet", StringComparison.Ordinal))
+            {
+                tailscaleStatus.Text = "Sharing is on. Apps on your Tailscale devices connect to this PC's Tailscale address with the server API key.";
+                _ = ShowTailnetAddress();
+            }
+            tailscaleStatus.ForeColor = positiveColor;
+        }
+        else
+        {
+            tailscaleStatus.Text = "Tailscale is installed. Start a model, then choose Share model API to reach it from your other devices.";
+            tailscaleStatus.ForeColor = foregroundColor;
+        }
+    }
+    async Task ShowTailnetAddress()
+    {
+        try
+        {
+            var address = await Ollama.TailnetAddress();
+            if (address.Problem == null && store.Value.ModelTailscale)
+                tailscaleStatus.Text = $"Shared on your tailnet: http://{address.Ip}:{store.Value.Port}/v1 (use the server API key).";
+            else if (address.Problem != null)
+            {
+                tailscaleStatus.Text = address.Problem + " Open Tailscale and sign in, then choose Share model API.";
+                tailscaleStatus.ForeColor = cautionColor;
+            }
+        }
+        catch (Exception) { }
+    }
+    void RefreshEngineStatus()
+    {
+        string root = store.Value.BasaltRoot;
+        bool blackwell = EngineDialog.HasBlackwell(hardware);
+        if (string.IsNullOrWhiteSpace(root))
+        {
+            basaltStatus.Text = "Not set up." + (blackwell ? " Your RTX 50-series graphics card can run it." : hardware.Gpus.Count > 0 ? " No RTX 50-series graphics card was found on this PC, so Basalt won't run here." : "");
+            basaltStatus.ForeColor = secondaryColor;
+        }
+        else if (!File.Exists(Basalt.Engine(root)) || !File.Exists(Basalt.Python(root)))
+        {
+            basaltStatus.Text = "This folder doesn't contain bin\\basalt.exe and its .venv Python environment.";
+            basaltStatus.ForeColor = cautionColor;
+        }
+        else
+        {
+            basaltStatus.Text = "✓ Ready." + (blackwell ? " RTX 50-series graphics card found." : " Note: no RTX 50-series graphics card was found on this PC.");
+            basaltStatus.ForeColor = blackwell ? positiveColor : cautionColor;
+        }
+        if (!showPoly.Checked)
+            polyStatus.Text = "Off. Turn it on to choose PolyStrata on the Model page.";
+        else
+            polyStatus.Text = PolyStrata.InstallProblem(store.Value.PolyStrataRoot) ?? "✓ Ready.";
+        // The download buttons are for getting an engine; once it is installed they make way for updates.
+        bool basaltInstalled = !string.IsNullOrWhiteSpace(root) && File.Exists(Basalt.Engine(root)) && File.Exists(Basalt.Python(root));
+        getBasalt.Visible = !basaltInstalled;
+        getPoly.Visible = PolyStrata.InstallProblem(store.Value.PolyStrataRoot) != null;
+        turboCard.Visible = Directory.Exists(engine.ExperimentalRoot) || store.Value.ShowTurboQuantControls;
+        RefreshCustomEngines();
+    }
+    string customEngineSignature = "";
+    async Task CheckBasaltUpdate()
+    {
+        string root = store.Value.BasaltRoot;
+        if (string.IsNullOrWhiteSpace(root) || !File.Exists(Basalt.Engine(root)))
+            throw new InvalidOperationException("Choose the Basalt folder first.");
+        basaltVersion.Text = "Basalt version: checking…";
+        var installed = await Task.Run(() => Basalt.InstalledVersion(root));
+        basaltRelease = await Basalt.LatestRelease();
+        string current = installed == null ? "unknown" : installed.Version + (installed.Custom ? " (custom build)" : "");
+        basaltVersion.Text = $"Basalt version: {current} · latest release {basaltRelease.Tag}";
+        bool newer = installed == null || Basalt.IsNewer(basaltRelease.Tag, installed.Version);
+        basaltDownload.Visible = newer;
+        notice.Text = !newer ? "Basalt is up to date."
+            : installed?.Custom == true ? $"Basalt {basaltRelease.Tag} is available. This PC runs a custom build based on {installed.Version}; it is left as it is. Download update opens the release page."
+            : $"Basalt {basaltRelease.Tag} is available. Download update opens the release page; stop the server before installing it.";
+    }
+    void RefreshCustomEngines()
+    {
+        // Rebuilt only when the list (or a folder's state) changed; this runs on every Engines page visit.
+        string signature = string.Join("|", store.Value.CustomEngines.Select(e => e.Name + "=" + e.Folder + "=" + CustomEngine.HasServer(e.Folder)));
+        if (signature == customEngineSignature && customEngineList.Controls.Count > 0)
+            return;
+        customEngineSignature = signature;
+        customEngineList.SuspendLayout();
+        customEngineList.Clear();
+        if (store.Value.CustomEngines.Count == 0)
+            Add(customEngineList, Secondary("No custom engines yet. Choose Add custom engine… and pick a folder with llama-server.exe."));
+        foreach (var entry in store.Value.CustomEngines.ToArray())
+        {
+            var row = HRow(new Padding(0, 2, 0, 2));
+            var text = VStack();
+            var title = Label(entry.Name);
+            title.Font = new Font("Segoe UI Semibold", 9.75f);
+            title.Margin = new Padding(0, 2, 0, 0);
+            Add(text, title);
+            bool ok = CustomEngine.HasServer(entry.Folder);
+            var path = Secondary((ok ? "" : "Missing llama-server.exe · ") + entry.Folder);
+            path.Margin = new Padding(0, 0, 0, 2);
+            path.ForeColor = ok ? secondaryColor : cautionColor;
+            Add(text, path);
+            row.Add(text, Fit.Fill);
+            row.Add(Button("Remove", () => RemoveCustomEngine(entry)), Fit.Auto);
+            Add(customEngineList, row);
+        }
+        customEngineList.ResumeLayout(true);
+        if (IsHandleCreated) ApplyTheme(customEngineList);
+    }
+    void RemoveCustomEngine(CustomEngine entry)
+    {
+        string id = CustomEngine.IdFor(entry.Name);
+        if (runtime.Active && runtime.LiveProfile?.RuntimeId == id)
+            throw new InvalidOperationException("Stop the server that uses this engine first.");
+        var users = store.Value.Models.Where(p => p.RuntimeId == id).ToList();
+        if (MessageBox.Show(this, $"Remove the custom engine \"{entry.Name}\"?" + (users.Count > 0 ? $"\n\n{users.Count} model(s) use it and will switch to the built-in llama.cpp." : "") + "\n\nIts folder and files are not deleted.", "Remove engine", MessageBoxButtons.YesNo, MessageBoxIcon.Question) != DialogResult.Yes)
+            return;
+        foreach (var p in users)
+            p.RuntimeId = EngineManager.BundledRuntime;
+        store.Value.CustomEngines.Remove(entry);
+        if (store.Value.DefaultRuntime == id)
+            store.Value.DefaultRuntime = EngineManager.BundledRuntime;
+        store.Save();
+        SyncRuntimeChoices();
+        if (Selected != null) { loading = true; runtimeChoice.SelectedItem = Selected.RuntimeId; loading = false; }
+        RefreshCustomEngines();
+        UpdateConditionalControls();
+        notice.Text = $"Removed {entry.Name}. Its folder was left as it is.";
+    }
+    void AddEngine(string? kind) => _ = Run(() => RunEngineSetup(false, kind));
+    async Task RunEngineSetup(bool firstRun, string? preselect)
+    {
+        using var dialog = new EngineDialog(pal, hardware, store.Value, firstRun, preselect);
+        bool chose = dialog.ShowDialog(this) == DialogResult.OK && dialog.Choice != null;
+        if (firstRun)
+        {
+            store.Value.WelcomeDone = true;
+            if (!chose)
+            {
+                store.Save();
+                notice.Text = "Setup skipped. The built-in llama.cpp picks the best backend automatically; add engines any time on the Engines page.";
+                return;
+            }
+        }
+        if (!chose)
+            return;
+        var choice = dialog.Choice!;
+        if (firstRun && choice.ModelsDirectory.Length > 0 && Directory.Exists(choice.ModelsDirectory))
+            store.Value.ModelsDirectory = modelFolder.Text = choice.ModelsDirectory;
+        string message;
+        switch (choice.Kind)
+        {
+            case "CUDA" or "Vulkan" or "CPU" or "Auto":
+                store.Value.Backend = choice.Kind;
+                message = choice.Kind == "CPU" ? "Engine set: llama.cpp on the processor." : $"Engine set: llama.cpp with {choice.Kind}.";
+                break;
+            case "Basalt":
+                store.Value.BasaltRoot = basaltRoot.Text = choice.Folder;
+                message = choice.Folder.Length == 0 ? "Basalt can be set up later on the Engines page." : "Basalt added. On the Model page, choose Basalt as a Flash-Next model's engine and pick its .basalt pack.";
+                break;
+            case "PolyStrata":
+                store.Value.PolyStrataRoot = polyRoot.Text = choice.Folder;
+                store.Value.PolyStrataEnabled = true;
+                loading = true;
+                showPoly.Checked = true;
+                loading = false;
+                message = "PolyStrata enabled. Choose it as the engine for a supported MoE model on the Model page.";
+                break;
+            default:
+                var entry = new CustomEngine { Name = choice.Name, Folder = choice.Folder };
+                store.Value.CustomEngines.Add(entry);
+                if (firstRun || store.Value.Models.Count == 0)
+                    store.Value.DefaultRuntime = CustomEngine.IdFor(entry.Name);
+                message = $"Added {entry.Name}. Choose it in a model's Engine list" + (store.Value.DefaultRuntime == CustomEngine.IdFor(entry.Name) ? "; new models use it automatically." : ".");
+                break;
+        }
+        store.Save();
+        if (firstRun && choice.Kind is "CUDA" or "Vulkan" or "CPU")
+        {
+            loading = true;
+            backendChoice.SelectedItem = store.Value.Backend;
+            loading = false;
+            backend = await ResolveBackend();
+            probe = await engine.Inspect(backend, Selected);
+            UpdateHardwareText();
+            version.Text = VersionText();
+        }
+        SyncRuntimeChoices();
+        SyncDefaultEngine();
+        RefreshEngineStatus();
+        UpdateConditionalControls();
+        notice.Text = message;
+    }
+    // A chosen backend that cannot run here falls back to automatic detection instead of failing to open.
+    async Task<string> ResolveBackend()
+    {
+        try { return await engine.Resolve(store.Value.Backend, hardware); }
+        catch (Exception ex) when (store.Value.Backend != "Auto")
+        {
+            notice.Text = $"{store.Value.Backend} isn't available on this PC ({runtime.Redact(ex.Message).Split('\n')[0]}). Using automatic detection instead.";
+            return await engine.Resolve("Auto", hardware);
+        }
+    }
+    void SyncDefaultEngine()
+    {
+        bool was = loading;
+        loading = true;
+        defaultEngine.Items.Clear();
+        defaultEngine.Items.Add(EngineManager.BundledRuntime);
+        foreach (var e in store.Value.CustomEngines)
+            defaultEngine.Items.Add(CustomEngine.IdFor(e.Name));
+        defaultEngine.SelectedItem = defaultEngine.Items.Contains(store.Value.DefaultRuntime) ? store.Value.DefaultRuntime : EngineManager.BundledRuntime;
+        loading = was;
     }
     async Task OpenUpdates()
     {
         suppressAutoUpdateCheck = true;
-        try { tabs.SelectedIndex = 4; }
+        try { tabs.SelectedTab = enginesPage; }
         finally { suppressAutoUpdateCheck = false; }
         await CheckForUpdates();
     }
@@ -892,17 +1367,41 @@ public sealed class MainForm : Form
         hardwareText.Text = activeGpu == null
             ? $"{backend} · {hardware.Cpu} · {hardware.PhysicalCores}C/{hardware.LogicalCores}T · {hardware.RamGiB:0} GB RAM ({hardware.AvailableRamGiB:0} available)"
             : $"{backend} · {activeGpu.Name} · {activeGpu.TotalGiB:0.#} GB dedicated VRAM ({activeGpu.AvailableGiB:0.#} available{(activeGpu.Estimated ? ", estimated" : "")}) · {hardware.PhysicalCores}C/{hardware.LogicalCores}T · {hardware.RamGiB:0} GB RAM ({hardware.AvailableRamGiB:0} available)";
+        tips.SetToolTip(hardwareText, hardwareText.Text);
         if (hardwareText.Tag is Label details)
             details.Text = string.Join("\n", hardware.Gpus.Select(g => $"{g.Name} · {g.Vendor} · {g.TotalGiB:0.#} GB dedicated VRAM{(g.Estimated ? " (availability estimated)" : $" · {g.AvailableGiB:0.#} GB available")}")) +
                 $"\n{hardware.Cpu} · {hardware.PhysicalCores} physical cores / {hardware.LogicalCores} logical processors\nSystem RAM · {hardware.RamGiB:0.#} GB installed · {hardware.AvailableRamGiB:0.#} GB currently available";
     }
-    string VersionText() => "Application  1.2.1\nllama.cpp  " + (probe?.Version.Trim() ?? "Unavailable") + "\nBackend  " + backend + "\nRuntime  " + (Selected?.RuntimeId ?? "Bundled");
+    string VersionText()
+    {
+        // llama-server prints "version: 0.1.2-dev (build 10549, commit b2e5e9b28)"; older builds print "version: 10549 (...)".
+        string build = probe == null ? "unavailable"
+            : Regex.Match(probe.Version, @"build\s+(\d+)") is { Success: true } b ? "b" + b.Groups[1].Value
+            : Regex.Match(probe.Version, @"version:\s*(\d+)\s*\(") is { Success: true } m ? "b" + m.Groups[1].Value
+            : probe.Version.Trim().Split('\n')[0];
+        return $"Engine build {build} · {backend} backend · selected model uses {EngineName(Selected?.RuntimeId ?? EngineManager.BundledRuntime)}";
+    }
     string Report() => runtime.Report(hardware, info, Selected, backend, probe?.Version ?? "Unknown");
     async Task Initialize()
     {
-        await Run(async () => { hardware = await Task.Run(Hardware.Detect); backend = await engine.Resolve(store.Value.Backend, hardware); UpdateHardwareText(); probe = await engine.Inspect(backend); version.Text = VersionText(); await ReloadModels(); if (!runtime.ExistingServer && string.IsNullOrWhiteSpace(notice.Text)) notice.Text = store.Notice; if (!store.Value.WelcomeDone) { using var welcome = new Form { Text = "Welcome to llama.cpp Launcher", Font = Font, Size = new Size(610, 390), StartPosition = FormStartPosition.CenterParent, AutoScaleMode = AutoScaleMode.Dpi }; var stack = new TableLayoutPanel { Dock = DockStyle.Fill, AutoSize = true, Padding = new Padding(24), ColumnCount = 1 }; welcome.Controls.Add(stack); Add(stack, Label("Your local model workspace", 18)); Add(stack, Label(hardware.Summary + "\nBackend: " + backend)); Add(stack, Button("Choose model folder", () => { using var f = new FolderBrowserDialog(); if (f.ShowDialog(welcome) == DialogResult.OK) store.Value.ModelsDirectory = f.SelectedPath; })); Add(stack, Button("Ready — add a model", () => welcome.Close())); welcome.ShowDialog(this); store.Value.WelcomeDone = true; store.Save(); modelFolder.Text = store.Value.ModelsDirectory; } var recovery = store.Value.StartupRecovery; if (!runtime.ExistingServer && !runtime.Active && Selected != null && store.Value.StartupFailed && recovery?.ProfileId == Selected.Id) { string cause = string.IsNullOrWhiteSpace(recovery.FirstActionableCause) ? "No actionable stderr line was captured." : recovery.FirstActionableCause; notice.Text = "Previous startup failed for this model. Safe settings keep its runtime and GPU backend while leaving the saved profile intact."; var choice = MessageBox.Show(this, $"Previous startup failed for this model.\n\nFirst cause: {cause}\nRuntime: {recovery.RuntimeId}\nBackend: {recovery.Backend}\n\nYes: retry with temporary safe settings\nNo: keep settings and retry using Start\nCancel: stay stopped", "Startup recovery", MessageBoxButtons.YesNoCancel, MessageBoxIcon.Warning); if (choice == DialogResult.Yes) await Start(true); } });
+        await Run(async () =>
+        {
+            hardware = await Task.Run(Hardware.Detect);
+            UpdateHardwareText();
+            RefreshEngineStatus();
+            // First launch: choose the engine before the backend is resolved, so the choice is used right away.
+            if (!store.Value.WelcomeDone)
+                await RunEngineSetup(true, null);
+            backend = await ResolveBackend();
+            UpdateHardwareText();
+            probe = await engine.Inspect(backend);
+            version.Text = VersionText();
+            await ReloadModels();
+            if (!runtime.ExistingServer && string.IsNullOrWhiteSpace(notice.Text)) notice.Text = store.Notice;
+            var recovery = store.Value.StartupRecovery; if (!runtime.ExistingServer && !runtime.Active && Selected != null && store.Value.StartupFailed && recovery?.ProfileId == Selected.Id) { string cause = string.IsNullOrWhiteSpace(recovery.FirstActionableCause) ? "No actionable stderr line was captured." : recovery.FirstActionableCause; notice.Text = "Previous startup failed for this model. Safe settings keep its runtime and GPU backend while leaving the saved profile intact."; var choice = MessageBox.Show(this, $"Previous startup failed for this model.\n\nFirst cause: {cause}\nRuntime: {recovery.RuntimeId}\nBackend: {recovery.Backend}\n\nYes: retry with temporary safe settings\nNo: keep settings and retry using Start\nCancel: stay stopped", "Startup recovery", MessageBoxButtons.YesNoCancel, MessageBoxIcon.Warning); if (choice == DialogResult.Yes) await Start(true); } });
         loading = false;
         UpdateStatus();
+        RefreshTailscale();
         ShowOllamaChoice(store.Value.OllamaEnabled, store.Value.OllamaTailscale);
         if (store.Value.ModelTailscale)
             await Run(async () => { await ModelTailnet.Share(store.Value); store.Save(); });
@@ -1014,7 +1513,12 @@ public sealed class MainForm : Form
         key.Text = store.Value.ApiKey;
         modelFolder.Text = store.Value.ModelsDirectory;
         autoCheck.Checked = store.Value.CheckUpdatesOnOpen;
+        SyncDefaultEngine();
+        // The Qwen Code bridge only applies to PCs with an imported Qwen launcher configuration.
+        qwenCard.Visible = File.Exists(store.Value.LegacyCommon) || File.Exists(store.Value.LegacyDesktop);
         loading = false;
+        RefreshEngineStatus();
+        ShowEmptyState();
         await SelectModel();
         if (pruned.Count > 0)
             notice.Text = $"Removed {pruned.Count} model(s) whose GGUF file no longer exists: {string.Join(", ", pruned.Select(p => p.Name))}. "
@@ -1022,10 +1526,14 @@ public sealed class MainForm : Form
     }
     async Task SelectModel()
     {
+        ShowEmptyState();
         if (Selected == null)
         {
             info = null;
             modelTitle.Text = "Add a GGUF to begin";
+            RefreshEstimates();
+            UpdateConditionalControls();
+            UpdateStatus();
             return;
         }
         store.Value.ActiveId = Selected.Id;
@@ -1063,10 +1571,19 @@ public sealed class MainForm : Form
         }
         catch (Exception ex) { modelTitle.Text = Selected.Name; modelDetails.Text = "Model unavailable: " + runtime.Redact(ex.Message); compatibility.Text = "! Select an accessible, valid GGUF model."; }
     }
+    // Without models, the Model card explains how to add one instead of showing empty settings.
+    void ShowEmptyState()
+    {
+        bool none = store.Value.Models.Count == 0;
+        emptyModels.Visible = none;
+        modelDetailsRow.Visible = !none;
+    }
     void LoadProfile()
     {
+        ShowEmptyState();
         if (Selected == null)
             return;
+        restorePreset.Visible = Selected.KnownGood != null;
         loading = true;
         var p = Selected;
         var o = p.Options;
@@ -1077,6 +1594,7 @@ public sealed class MainForm : Form
         EnsureComboValue(cacheK, o.S("CacheK"));
         EnsureComboValue(cacheV, o.S("CacheV"));
         gpu.Text = o.S("GpuLayers");
+        if (gpu.IsHandleCreated) { gpu.SelectionStart = gpu.Text.Length; gpu.SelectionLength = 0; }
         threads.Value = Math.Clamp(o.I("Threads", 8), 1, 1024);
         batch.Value = Math.Clamp(o.I("BatchSize", 512), 1, 65536);
         ubatch.Value = Math.Clamp(o.I("UBatchSize", 128), 1, 65536);
@@ -1256,15 +1774,28 @@ public sealed class MainForm : Form
         RefreshEstimates();
         notice.Text = showTurbo.Checked ? "TurboQuant controls are now available per model on the Model page." : "TurboQuant controls hidden; ordinary K/V settings remain unchanged.";
     }
-    // The PolyStrata runtime is offered only while its experimental switch is on.
+    // The Engine list: built-in llama.cpp, the experimental fork when installed, Basalt, PolyStrata while
+    // its switch is on, and every custom build. A model's current engine always stays listed.
     void SyncRuntimeChoices()
     {
-        if (!runtimeChoice.Items.Contains(Basalt.Runtime)) runtimeChoice.Items.Add(Basalt.Runtime);
-        bool listed = runtimeChoice.Items.Contains(PolyStrata.Runtime);
-        if (showPoly.Checked && !listed)
-            runtimeChoice.Items.Add(PolyStrata.Runtime);
-        else if (!showPoly.Checked && listed)
-            runtimeChoice.Items.Remove(PolyStrata.Runtime);
+        var wanted = new List<string> { EngineManager.BundledRuntime };
+        if (Directory.Exists(engine.ExperimentalRoot) || Selected?.RuntimeId == EngineManager.FlashNextRuntime)
+            wanted.Add(EngineManager.FlashNextRuntime);
+        wanted.Add(Basalt.Runtime);
+        if (showPoly.Checked || Selected?.RuntimeId == PolyStrata.Runtime)
+            wanted.Add(PolyStrata.Runtime);
+        wanted.AddRange(store.Value.CustomEngines.Select(e => CustomEngine.IdFor(e.Name)));
+        if (Selected != null && !wanted.Contains(Selected.RuntimeId))
+            wanted.Add(Selected.RuntimeId);
+        if (runtimeChoice.Items.Cast<object>().Select(x => x.ToString()).SequenceEqual(wanted))
+            return;
+        bool was = loading;
+        loading = true;
+        object? current = runtimeChoice.SelectedItem;
+        runtimeChoice.Items.Clear();
+        runtimeChoice.Items.AddRange(wanted.Cast<object>().ToArray());
+        runtimeChoice.SelectedItem = current is string id && wanted.Contains(id) ? id : Selected?.RuntimeId;
+        loading = was;
     }
     void ShowPolyChanged(object? sender, EventArgs e)
     {
@@ -1281,8 +1812,8 @@ public sealed class MainForm : Form
         if (!showPoly.Checked)
             foreach (var p in store.Value.Models.Where(p => p.RuntimeId == PolyStrata.Runtime))
                 p.RuntimeId = EngineManager.BundledRuntime;
-        if (showPoly.Checked && string.IsNullOrWhiteSpace(store.Value.PolyStrataRoot) && Directory.Exists(@"C:\AI\PolyStrata"))
-            polyRoot.Text = store.Value.PolyStrataRoot = @"C:\AI\PolyStrata";
+        if (showPoly.Checked && string.IsNullOrWhiteSpace(store.Value.PolyStrataRoot) && Directory.Exists(@"C:\PolyStrata"))
+            polyRoot.Text = store.Value.PolyStrataRoot = @"C:\PolyStrata";
         store.Value.PolyStrataEnabled = showPoly.Checked;
         store.Save();
         loading = true;
@@ -1291,9 +1822,10 @@ public sealed class MainForm : Form
             runtimeChoice.SelectedItem = Selected.RuntimeId;
         loading = false;
         UpdateConditionalControls();
+        RefreshEngineStatus();
         notice.Text = showPoly.Checked
-            ? PolyStrata.InstallProblem(store.Value.PolyStrataRoot) ?? "PolyStrata can now be chosen under Model runtime for the MoE models it supports."
-            : "PolyStrata turned off. Models that used it are back on the bundled llama.cpp engine.";
+            ? PolyStrata.InstallProblem(store.Value.PolyStrataRoot) ?? "PolyStrata can now be chosen as the engine on the Model page for the MoE models it supports."
+            : "PolyStrata turned off. Models that used it are back on the built-in llama.cpp.";
     }
     async Task ChangeRuntime()
     {
@@ -1304,7 +1836,18 @@ public sealed class MainForm : Form
         var p = Selected;
         // A Flash-Next build pinned to the experimental llama.cpp runtime may still move to PolyStrata; only the
         // bundled llama.cpp choice is redirected to the runtime that can load it.
-        if (info != null && engine.RequiresExperimentalRuntime(info)
+        if (CustomEngine.IsCustom(runtimeChoice.Text))
+        {
+            string? folder = store.Value.CustomEngines.FirstOrDefault(e => CustomEngine.IdFor(e.Name) == runtimeChoice.Text)?.Folder;
+            if (!CustomEngine.HasServer(folder))
+            {
+                loading = true; runtimeChoice.SelectedItem = p.RuntimeId; loading = false;
+                notice.Text = $"{CustomEngine.NameOf(runtimeChoice.Text)}: llama-server.exe was not found in {folder}. Check the folder on the Engines page.";
+                return;
+            }
+        }
+        // A user's own build is their explicit choice, so it is not redirected either.
+        if (info != null && engine.RequiresExperimentalRuntime(info) && !CustomEngine.IsCustom(runtimeChoice.Text)
             && runtimeChoice.Text != EngineManager.FlashNextRuntime && runtimeChoice.Text != PolyStrata.Runtime && runtimeChoice.Text != Basalt.Runtime)
         {
             p.RuntimeId = EngineManager.FlashNextRuntime;
@@ -1318,7 +1861,7 @@ public sealed class MainForm : Form
             UpdateStatus();
             return;
         }
-        if (runtimeChoice.Text == "Bundled" && p.TurboQuantEnabled)
+        if ((runtimeChoice.Text == "Bundled" || CustomEngine.IsCustom(runtimeChoice.Text)) && p.TurboQuantEnabled)
         {
             var answer = MessageBox.Show(this,
                 "This model currently uses TurboQuant, which requires the experimental native runtime. Disable TurboQuant and restore its ordinary K/V cache settings?",
@@ -1343,7 +1886,7 @@ public sealed class MainForm : Form
                     : null);
             string? config = problem == null ? PolyStrata.MatchConfig(store.Value.PolyStrataRoot, p.Path) : null;
             if (problem == null && config == null)
-                problem = "PolyStrata has no run config for this model yet. Run its setup for this GGUF (python setup.py --gguf-dir <folder> --no-start), then choose the runtime again.";
+                problem = PolyStrata.NoConfigProblem(p.Path) + ", then choose PolyStrata again.";
             if (problem != null)
             {
                 loading = true;
@@ -1441,18 +1984,22 @@ public sealed class MainForm : Form
             acceleration.Enabled = true;
             cpuMoe.Enabled = true;
         }
-        SyncEngineQuick();
-    }
-    void SyncEngineQuick()
-    {
-        bool offer = info != null && PolyStrata.Supports(info) && (showPoly.Checked || info.Architecture.Equals("qwen4exp", StringComparison.OrdinalIgnoreCase));
-        engineQuick.Visible = offer;
-        if (!offer || Selected == null)
-            return;
-        bool was = loading;
-        loading = true;
-        engineQuick.SelectedItem = Selected.RuntimeId == PolyStrata.Runtime ? "PolyStrata" : Selected.RuntimeId == Basalt.Runtime ? "Basalt" : "llama.cpp";
-        loading = was;
+        string id = Selected?.RuntimeId ?? runtimeChoice.Text;
+        bool external = id == PolyStrata.Runtime || id == Basalt.Runtime;
+        // Only the slot count of the engine in use is shown, under one name.
+        llamaSlotsRow.Visible = !external;
+        polySlotsRow.Visible = external;
+        basaltPackRow.Visible = id == Basalt.Runtime;
+        moeCard.Enabled = !external;
+        engineHint.Text = Selected == null ? "" : id switch
+        {
+            EngineManager.BundledRuntime => $"Official llama.cpp build, running on {backend}. Works with every GGUF model.",
+            EngineManager.FlashNextRuntime => "A pinned llama.cpp fork with TurboQuant KV-cache compression, used for Qwen3.8 Flash-Next.",
+            Basalt.Runtime => "For NVIDIA RTX 50-series (Blackwell) graphics cards only. Runs this model from its .basalt pack below; set up the Basalt folder on the Engines page.",
+            PolyStrata.Runtime => "Experimental engine for large MoE models. It manages its own expert placement and memory.",
+            _ when CustomEngine.IsCustom(id) => "Your llama.cpp build in " + (store.Value.CustomEngines.FirstOrDefault(e => CustomEngine.IdFor(e.Name) == id)?.Folder ?? "an unknown folder") + ".",
+            _ => ""
+        };
     }
     void SyncContextSlider()
     {
@@ -1486,32 +2033,44 @@ public sealed class MainForm : Form
     {
         if (Selected == null || info == null)
         {
-            memory.Text = "Memory estimate unavailable until a valid GGUF is selected.";
+            memoryFit.Text = Selected == null ? "Add a model to see whether it fits in memory." : "Reading the model…";
+            memoryFit.ForeColor = secondaryColor;
+            memory.Text = "";
+            vramBar.Set("Graphics memory (VRAM)", "–", 0, Tone.Neutral);
+            ramBar.Set("System memory (RAM)", "–", 0, Tone.Neutral);
             compatibilitySummary.Text = "No model selected.";
+            accelerationSummary.Text = "";
+            placement.Text = "";
+            contextHint.Text = "";
             return;
         }
         var e = MemoryEstimator.Calculate(info, Selected, hardware, backend);
         bool runningCurrent = runtime.Active && runtime.LiveProfile?.Id == Selected.Id && runtime.LiveContext is > 0;
         bool tight = e.State == "Tight";
-        memory.ForeColor = runningCurrent ? positiveColor : e.OverBudget ? dangerColor : tight ? cautionColor : positiveColor;
         var policy = MemoryPolicies.Resolve(Selected);
-        string vramLine = e.UsesGpu
-            ? $"VRAM {e.Vram:0.0}/{e.AvailableVram:0.0} GB available; {e.VramMargin:0.0} GB margin after {e.VramReserve:0.0} GB reserve"
-            : "VRAM estimate not used for CPU placement";
-        string vramBreakdown = e.UsesGpu
-            ? $"\nEstimated VRAM: model {e.ModelVram:0.0} + KV {e.KvVram:0.0} + runtime/compute {e.RuntimeVram:0.0} GB"
-            : "";
-        string fit = runningCurrent ? "Model is running; its VRAM is already allocated"
-            : e.OverBudget
-            ? "Likely to exceed available memory"
-            : tight
-                ? "Tight memory margin — expected to run, but with little headroom"
-                : "Within the estimated memory budget";
-        string certainty = e.Approximate ? " · estimate approximate" : "";
+        Tone fitTone = runningCurrent ? Tone.Positive : e.OverBudget ? Tone.Danger : tight ? Tone.Caution : Tone.Positive;
+        memoryFit.ForeColor = pal.ToneColor(fitTone);
+        memoryFit.Text = runningCurrent ? "✓ Running. Its memory is already allocated."
+            : e.OverBudget ? "✕ Likely to exceed available memory. Lower the context or cache precision, or use Auto Optimize."
+            : tight ? "! Tight fit. It should run, with little headroom."
+            : "✓ Fits in memory" + (e.Approximate ? " (approximate estimate)" : "") + ".";
+        // Bars show the estimate against what is free right now; a running model is already counted as used.
+        if (!e.UsesGpu)
+            vramBar.Set("Graphics memory (VRAM)", "Not used: the model runs on the CPU", 0, Tone.Neutral);
+        else if (runningCurrent && hardware.Gpus.FirstOrDefault() is Gpu g && g.TotalGiB > 0)
+            vramBar.Set("Graphics memory (VRAM)", $"{g.TotalGiB - g.AvailableGiB:0.0} of {g.TotalGiB:0.#} GB in use", (g.TotalGiB - g.AvailableGiB) / g.TotalGiB, Tone.Positive);
+        else
+            vramBar.Set("Graphics memory (VRAM)", $"needs {e.Vram:0.0} GB · {e.AvailableVram:0.0} GB free", e.AvailableVram > 0 ? e.Vram / e.AvailableVram : 1,
+                e.Vram > e.AvailableVram ? Tone.Danger : e.VramMargin < 0 ? Tone.Caution : Tone.Positive);
+        ramBar.Set("System memory (RAM)", runningCurrent ? $"{hardware.RamGiB - hardware.AvailableRamGiB:0.0} of {hardware.RamGiB:0} GB in use" : $"needs {e.Ram:0.0} GB · {e.AvailableRam:0.0} GB free",
+            runningCurrent ? (hardware.RamGiB > 0 ? (hardware.RamGiB - hardware.AvailableRamGiB) / hardware.RamGiB : 0) : e.AvailableRam > 0 ? e.Ram / e.AvailableRam : 1,
+            runningCurrent ? Tone.Positive : e.Ram > e.AvailableRam ? Tone.Danger : e.RamMargin < 0 ? Tone.Caution : Tone.Positive);
+        memory.ForeColor = secondaryColor;
         memory.Text = runningCurrent
-            ? $"{fit} · live context {runtime.LiveContext:N0} · current free VRAM {hardware.Gpus.FirstOrDefault()?.AvailableGiB ?? 0:0.0} GB\nEstimated allocation: model {e.ModelVram:0.0} + KV {e.KvVram:0.0} + runtime/compute {e.RuntimeVram:0.0} GB. Free memory is measured after loading."
-            : $"{fit}{certainty} · {policy.Name} · {vramLine}{vramBreakdown}\nRAM {e.Ram:0.0}/{e.AvailableRam:0.0} GB available; {e.RamMargin:0.0} GB margin after {e.RamReserve:0.0} GB reserve" +
-            (policy.Name == "Off" ? " · Launcher checks are disabled; this estimate is informational." : "");
+            ? $"Live context {runtime.LiveContext:N0}. Estimated allocation: model {e.ModelVram:0.0} + KV cache {e.KvVram:0.0} + runtime {e.RuntimeVram:0.0} GB. Free memory is measured after loading."
+            : (e.UsesGpu ? $"Estimated VRAM: model {e.ModelVram:0.0} + KV cache {e.KvVram:0.0} + runtime {e.RuntimeVram:0.0} GB. Margin after the {e.VramReserve:0.0} GB reserve: {e.VramMargin:0.0} GB. " : "")
+              + $"RAM margin after the {e.RamReserve:0.0} GB reserve: {e.RamMargin:0.0} GB. Memory safety: {policy.Name}"
+              + (policy.Name == "Off" ? " (launcher checks are off; this estimate is informational)." : ".");
         contextHint.Text = runningCurrent
             ? $"Live context {runtime.LiveContext:N0} · configured context {context.Value:N0} · native limit {(info.NativeContext > 0 ? info.NativeContext.ToString("N0") : "Unknown")}."
             : $"Context {context.Value:N0} · memory recommendation ~{e.Recommended:N0} · native limit {(info.NativeContext > 0 ? info.NativeContext.ToString("N0") : "Unknown")}. Exact values are preserved; advice never changes them automatically.";
@@ -1668,9 +2227,16 @@ public sealed class MainForm : Form
     }
     void UpdateStatus()
     {
-        status.Text = (runtime.Active && runtime.State.StartsWith("Running", StringComparison.Ordinal)
-            ? (runtime.State.Contains("Live", StringComparison.Ordinal) ? "Live · reconnected" : "Live · running")
-            : runtime.State) + (unsaved ? " · unsaved changes" : restartRequired ? " · restart required" : "");
+        string state = runtime.State;
+        bool running = runtime.Active && state.StartsWith("Running", StringComparison.Ordinal);
+        statusPill.Text = running ? (state.Contains("Live", StringComparison.Ordinal) ? "Running · reconnected" : "Running")
+            : busy && state == "Stopped" ? "Starting…" : state;
+        statusPill.Tone = running ? Tone.Positive
+            : state.StartsWith("Loading", StringComparison.Ordinal) || state.StartsWith("Stopping", StringComparison.Ordinal) || busy || state.StartsWith("Existing", StringComparison.Ordinal) ? Tone.Caution
+            : state.StartsWith("Stopped", StringComparison.Ordinal) ? Tone.Neutral : Tone.Danger;
+        tips.SetToolTip(statusPill, running ? $"{runtime.LiveProfile?.Name} is loaded on port {store.Value.Port}. Closing the launcher keeps it running." : "Server status");
+        changesLabel.Text = unsaved ? "● Unsaved changes" : restartRequired ? "● Restart to apply changes" : "";
+        changesLabel.ForeColor = cautionColor;
         start.Enabled = !busy && !runtime.Active && !runtime.ExistingServer && info != null;
         restart.Enabled = !busy && runtime.Active && info != null;
         stop.Enabled = runtime.Active || !busy && runtime.CanStopExisting;
@@ -1678,13 +2244,36 @@ public sealed class MainForm : Form
         models.Enabled = !busy && !runtime.Active;
         foreach (var b in mutationButtons)
             b.Enabled = !busy && !runtime.Active;
-        for (int i = 0; i < 3; i++)
-            tabs.TabPages[i].Enabled = !busy;
+        foreach (var page in new[] { modelPage, advancedPage, networkPage })
+            page.Enabled = !busy;
         backendChoice.Enabled = !runtime.Active && !busy;
         runtimeChoice.Enabled = Selected != null && !runtime.Active && !busy;
-        network.Text = $"Bind: {(lan.Checked ? "0.0.0.0" : "127.0.0.1")}:{port.Value}\nLocal API: http://127.0.0.1:{port.Value}/v1\nLAN API: {(lan.Checked ? $"http://{Integration.LanAddress()}:{port.Value}/v1" : "Disabled")}\nServer: {runtime.State}"
-            + (runtime.LiveModelId.Length > 0 ? $"\nLive model ID: {runtime.LiveModelId}" : "")
-            + (runtime.LiveContext is int liveContext ? $"\nLive context per slot: {liveContext:N0}" : "");
+        bool live = runtime.Active || runtime.ExistingServer;
+        string lanAddress = lan.Checked ? Integration.LanAddress() : "";
+        network.Text = $"Listening on {(lan.Checked ? "0.0.0.0 (all adapters)" : "127.0.0.1 (this PC only)")}, port {port.Value} · server: {runtime.State}"
+            + (runtime.LiveModelId.Length > 0 ? $" · model ID: {runtime.LiveModelId}" : "")
+            + (runtime.LiveContext is int liveContext ? $" · context per slot: {liveContext:N0}" : "");
+        localStatus.Text = live
+            ? $"✓ Running. Apps on this PC connect to http://127.0.0.1:{port.Value}/v1"
+            : $"✓ Ready. Once a model is started, apps on this PC connect to http://127.0.0.1:{port.Value}/v1";
+        localStatus.ForeColor = positiveColor;
+        bool externalEngine = Selected?.RuntimeId is PolyStrata.Runtime or Basalt.Runtime;
+        if (!lan.Checked)
+        {
+            lanStatus.Text = "Off. Localhost works, but other devices on your network can't connect until you turn this on.";
+            lanStatus.ForeColor = cautionColor;
+        }
+        else if (externalEngine)
+        {
+            lanStatus.Text = "On, but the selected engine only listens on this PC. Use Tailscale below to reach it from other devices.";
+            lanStatus.ForeColor = cautionColor;
+        }
+        else
+        {
+            lanStatus.Text = $"On. Devices on your network connect to http://{lanAddress}:{port.Value}/v1"
+                + (live && (unsaved || restartRequired) ? " after you Save and Restart the model." : live ? "" : " once the model starts.");
+            lanStatus.ForeColor = live && (unsaved || restartRequired) ? cautionColor : positiveColor;
+        }
     }
     async Task Run(Func<Task> action)
     {
@@ -1717,7 +2306,9 @@ public sealed class MainForm : Form
             models.SelectedItem = existing;
             return;
         }
-        var p = new Profile { Path = path, Name = m.Name, MemorySafety = store.Value.DefaultMemorySafety, RuntimeId = engine.RequiresExperimentalRuntime(m) ? EngineManager.FlashNextRuntime : EngineManager.BundledRuntime };
+        string preferred = store.Value.DefaultRuntime;
+        bool customDefault = CustomEngine.IsCustom(preferred) && CustomEngine.HasServer(store.Value.CustomEngines.FirstOrDefault(e => CustomEngine.IdFor(e.Name) == preferred)?.Folder);
+        var p = new Profile { Path = path, Name = m.Name, MemorySafety = store.Value.DefaultMemorySafety, RuntimeId = customDefault ? preferred : engine.RequiresExperimentalRuntime(m) ? EngineManager.FlashNextRuntime : EngineManager.BundledRuntime };
         p.Alias = "local-" + p.Id[..12];
         p.Options["NativeContextLimit"] = m.NativeContext > 0 ? m.NativeContext : 262144;
         engine.EnsureCompatibleProfile(p, m);
@@ -1749,111 +2340,120 @@ public sealed class MainForm : Form
     void ApplyTheme()
     {
         bool dark = store.Value.Theme == "Dark" || (store.Value.Theme == "System" && (int?)Registry.GetValue(@"HKEY_CURRENT_USER\Software\Microsoft\Windows\CurrentVersion\Themes\Personalize", "AppsUseLightTheme", 1) == 0);
-        if (SystemInformation.HighContrast)
-        {
-            windowColor = SystemColors.Window;
-            surfaceColor = SystemColors.Window;
-            inputColor = SystemColors.Control;
-            borderColor = SystemColors.ActiveBorder;
-            foregroundColor = SystemColors.WindowText;
-            secondaryColor = SystemColors.GrayText;
-            accentColor = SystemColors.Highlight;
-            positiveColor = cautionColor = dangerColor = SystemColors.WindowText;
-        }
-        else
-        {
-            windowColor = dark ? Color.FromArgb(25, 25, 25) : Color.FromArgb(247, 247, 247);
-            surfaceColor = dark ? Color.FromArgb(39, 39, 39) : Color.White;
-            inputColor = dark ? Color.FromArgb(48, 48, 48) : Color.FromArgb(250, 250, 250);
-            borderColor = dark ? Color.FromArgb(76, 76, 76) : Color.FromArgb(196, 196, 196);
-            foregroundColor = dark ? Color.FromArgb(230, 230, 230) : Color.FromArgb(30, 30, 30);
-            secondaryColor = dark ? Color.FromArgb(184, 184, 184) : Color.FromArgb(82, 82, 82);
-            accentColor = dark ? Color.FromArgb(0, 120, 212) : Color.FromArgb(0, 95, 184);
-            positiveColor = dark ? Color.FromArgb(113, 205, 132) : Color.FromArgb(25, 125, 54);
-            cautionColor = dark ? Color.FromArgb(238, 193, 79) : Color.FromArgb(151, 103, 0);
-            dangerColor = dark ? Color.FromArgb(235, 104, 104) : Color.FromArgb(180, 35, 35);
-        }
-        void Apply(Control c)
-        {
-            c.BackColor = c is TextBox or ComboBox or NumericUpDown or System.Windows.Forms.Button ? inputColor : c is TabPage ? surfaceColor : windowColor;
-            c.ForeColor = c is Label label && label.Font.Size <= 9.1f ? secondaryColor : foregroundColor;
-            if (c is Button b)
-            {
-                b.FlatAppearance.BorderColor = borderColor;
-                b.FlatAppearance.MouseOverBackColor = Color.FromArgb(dark ? 62 : 232, dark ? 62 : 232, dark ? 62 : 232);
-            }
-            if (c is ThemedButton themed)
-            {
-                themed.DisabledBackColor = dark ? Color.FromArgb(52, 52, 52) : Color.FromArgb(232, 232, 232);
-                themed.DisabledForeColor = dark ? Color.FromArgb(168, 168, 168) : Color.FromArgb(112, 112, 112);
-                themed.DisabledBorderColor = dark ? Color.FromArgb(72, 72, 72) : Color.FromArgb(205, 205, 205);
-                themed.Invalidate();
-            }
-            if (c is ThemedComboBox themedCombo)
-            {
-                themedCombo.ChromeBackColor = inputColor;
-                themedCombo.ChromeForeColor = secondaryColor;
-                themedCombo.ChromeBorderColor = borderColor;
-                themedCombo.ChromeHoverBackColor = SystemInformation.HighContrast ? SystemColors.Highlight : dark ? Color.FromArgb(62, 62, 62) : Color.FromArgb(232, 232, 232);
-                themedCombo.ChromeHoverForeColor = SystemInformation.HighContrast ? SystemColors.HighlightText : foregroundColor;
-                themedCombo.ChromeHoverBorderColor = SystemInformation.HighContrast ? SystemColors.Highlight : accentColor;
-                themedCombo.Invalidate();
-            }
-            if (c is ThemedNumericUpDown themedNumber)
-            {
-                themedNumber.ChromeBackColor = inputColor;
-                themedNumber.ChromeForeColor = secondaryColor;
-                themedNumber.ChromeBorderColor = borderColor;
-                themedNumber.Invalidate();
-            }
-            if (c is ThemedScrollHost themedScroll)
-            {
-                themedScroll.TrackBackColor = windowColor;
-                themedScroll.ThumbColor = dark ? Color.FromArgb(104, 104, 104) : Color.FromArgb(145, 145, 145);
-                themedScroll.ThumbHoverColor = dark ? Color.FromArgb(132, 132, 132) : Color.FromArgb(112, 112, 112);
-                themedScroll.Invalidate();
-            }
-            if (c is LinkLabel link)
-            {
-                link.LinkColor = accentColor;
-                link.ActiveLinkColor = accentColor;
-                link.VisitedLinkColor = accentColor;
-            }
-            foreach (Control child in c.Controls)
-                Apply(child);
-        }
-        Apply(this);
-        if (start != null)
-        {
-            start.BackColor = accentColor;
-            start.ForeColor = Color.White;
-            start.FlatAppearance.BorderColor = accentColor;
-        }
+        pal = Palette.Create(dark, SystemInformation.HighContrast);
+        windowColor = pal.Chrome;
+        surfaceColor = pal.Card;
+        inputColor = pal.Input;
+        borderColor = pal.Border;
+        foregroundColor = pal.Fore;
+        secondaryColor = pal.Muted;
+        accentColor = pal.Accent;
+        positiveColor = pal.Positive;
+        cautionColor = pal.Caution;
+        dangerColor = pal.Danger;
+        BackColor = pal.Chrome;
+        ForeColor = pal.Fore;
+        foreach (Control child in Controls)
+            ApplyTheme(child, pal.Chrome);
         tips.BackColor = surfaceColor;
         tips.ForeColor = foregroundColor;
-        tabs.HeaderColor = windowColor;
-        tabs.SelectedColor = surfaceColor;
-        tabs.TextColor = foregroundColor;
-        tabs.MutedTextColor = secondaryColor;
-        tabs.AccentColor = accentColor;
-        tabs.BorderColor = borderColor;
         foreach (var bar in new[] { contextSlider, cacheKSlider, cacheVSlider })
         {
-            bar.TrackColor = borderColor;
-            bar.AccentColor = accentColor;
+            bar.TrackColor = pal.Border;
+            bar.AccentColor = pal.Accent;
             bar.Invalidate();
         }
         NativeTheme.Apply(this, dark);
         tabs.Invalidate();
         if (info != null && Selected != null)
             RefreshEstimates();
+        if (start != null && nav.Count > 0)
+        {
+            UpdateStatus();
+            RefreshTailscale();
+            RefreshEngineStatus();
+        }
+    }
+    // Re-themes controls created after startup (the custom engine list).
+    void ApplyTheme(Control subtree)
+    {
+        Color background = pal.Page;
+        for (var parent = subtree.Parent; parent != null; parent = parent.Parent)
+            if (parent is CardPanel) { background = pal.Card; break; }
+        ApplyTheme(subtree, background);
+        NativeTheme.ApplyTo(subtree, pal.Dark);
+    }
+    void ApplyTheme(Control c, Color background)
+    {
+        Color own = c switch
+        {
+            _ when c == logs => pal.Card,
+            CardPanel => pal.Card,
+            PageHost or ThemedScrollHost => pal.Page,
+            _ when c.Parent is PageHost => pal.Page,
+            TextBox or ComboBox or NumericUpDown => pal.Input,
+            _ when c.Tag as string == "Chrome" => pal.Chrome,
+            _ => background
+        };
+        c.BackColor = own;
+        c.ForeColor = c is Label label && label.Font.Size <= 9.1f ? pal.Muted : pal.Fore;
+        switch (c)
+        {
+            case CardPanel card: card.Palette = pal; break;
+            case NavButton item: item.Palette = pal; break;
+            case StatusPill pill: pill.Palette = pal; break;
+            case UsageBar usage: usage.Palette = pal; break;
+            case ToggleSwitch toggle: toggle.Palette = pal; break;
+            case ThemedButton button:
+                button.Palette = pal;
+                button.DisabledBackColor = Palette.Blend(pal.Border, background, pal.Dark ? 0.35 : 0.45);
+                button.DisabledForeColor = pal.Muted;
+                button.DisabledBorderColor = pal.Border;
+                break;
+            case InfoButton info:
+                info.ForeColor = pal.Muted;
+                info.HoverColor = pal.Accent;
+                break;
+            case ThemedComboBox combo:
+                combo.ChromeBackColor = pal.Input;
+                combo.ChromeForeColor = pal.Muted;
+                combo.ChromeBorderColor = pal.Border;
+                combo.ChromeHoverBackColor = pal.HighContrast ? SystemColors.Highlight : pal.Hover;
+                combo.ChromeHoverForeColor = pal.HighContrast ? SystemColors.HighlightText : pal.Fore;
+                combo.ChromeHoverBorderColor = pal.HighContrast ? SystemColors.Highlight : pal.Accent;
+                break;
+            case ThemedNumericUpDown number:
+                number.ChromeBackColor = pal.Input;
+                number.ChromeForeColor = pal.Muted;
+                number.ChromeBorderColor = pal.Border;
+                break;
+            case ThemedScrollHost scroll:
+                scroll.TrackBackColor = pal.Page;
+                scroll.ThumbColor = pal.Dark ? Color.FromArgb(78, 82, 93) : Color.FromArgb(186, 191, 200);
+                scroll.ThumbHoverColor = pal.Dark ? Color.FromArgb(108, 113, 126) : Color.FromArgb(146, 152, 163);
+                break;
+            case LinkLabel link:
+                link.LinkColor = link.ActiveLinkColor = link.VisitedLinkColor = pal.Accent;
+                break;
+            case TextBox { Multiline: false } box:
+                box.BorderStyle = BorderStyle.FixedSingle;
+                break;
+        }
+        c.Invalidate();
+        foreach (Control child in c.Controls)
+            ApplyTheme(child, own);
     }
     void RestoreWindowPlacement()
     {
         var primary = Screen.PrimaryScreen!.WorkingArea;
-        int width = Math.Clamp(store.Value.WindowWidth, 700, primary.Width);
-        int height = Math.Clamp(store.Value.WindowHeight, 600, primary.Height);
-        Rectangle desired = store.Value.WindowX == int.MinValue || store.Value.WindowY == int.MinValue
+        bool saved = store.Value.WindowX != int.MinValue && store.Value.WindowY != int.MinValue;
+        // A first launch opens at a comfortable size for this monitor; later launches reuse the saved pixels.
+        double scale = DeviceDpi / 96.0;
+        int width = saved ? store.Value.WindowWidth : (int)(1180 * scale);
+        int height = saved ? store.Value.WindowHeight : (int)(840 * scale);
+        width = Math.Clamp(width, Math.Min(MinimumSize.Width, primary.Width), primary.Width);
+        height = Math.Clamp(height, Math.Min(MinimumSize.Height, primary.Height), primary.Height);
+        Rectangle desired = !saved
             ? new Rectangle(primary.Left + (primary.Width - width) / 2, primary.Top + (primary.Height - height) / 2, width, height)
             : new Rectangle(store.Value.WindowX, store.Value.WindowY, width, height);
         var screen = Screen.AllScreens.FirstOrDefault(s => s.WorkingArea.IntersectsWith(desired)) ?? Screen.PrimaryScreen!;
@@ -2059,6 +2659,96 @@ public sealed class MainForm : Form
         }
     }
     // Test harness uses actual control layout and rendering at each scale, without changing OS settings.
+    protected override bool ProcessCmdKey(ref Message msg, Keys keyData)
+    {
+        int step = keyData switch
+        {
+            Keys.Control | Keys.Tab or Keys.Control | Keys.PageDown => 1,
+            Keys.Control | Keys.Shift | Keys.Tab or Keys.Control | Keys.PageUp => -1,
+            _ => 0
+        };
+        if (step != 0 && tabs.TabPages.Count > 0)
+        {
+            tabs.SelectedIndex = (tabs.SelectedIndex + step + tabs.TabPages.Count) % tabs.TabPages.Count;
+            return true;
+        }
+        return base.ProcessCmdKey(ref msg, keyData);
+    }
+    void EndLiveResize()
+    {
+        ThemedScrollHost.LiveResize = false;
+        if (tabs.SelectedTab?.Controls.Count > 0 && tabs.SelectedTab.Controls[0] is ThemedScrollHost host)
+            host.Refit();
+    }
+    // Times what users feel: switching pages and dragging the window edge. Each step waits until every
+    // pending layout and paint has been processed, like a real frame.
+    internal string PerformanceForTest()
+    {
+        hardware = Hardware.Detect();
+        backend = "CUDA";
+        UpdateHardwareText();
+        loading = true;
+        foreach (var p in store.Value.Models)
+            models.Items.Add(p);
+        models.SelectedItem = store.Value.Models.FirstOrDefault(p => p.Id == store.Value.ActiveId);
+        if (Selected != null)
+            info = GgufInspector.Inspect(Selected.Path);
+        LoadProfile();
+        loading = false;
+        Show();
+        Size = new Size(1180, 840);
+        UpdateStatus();
+        Application.DoEvents();
+        var report = new System.Text.StringBuilder();
+        double layoutTotal = 0, paintTotal = 0;
+        double Frame(Action step)
+        {
+            var watch = Stopwatch.StartNew();
+            step();
+            double layout = watch.Elapsed.TotalMilliseconds;
+            // Paint only what Windows invalidated, as during a real drag or page switch.
+            Application.DoEvents();
+            layoutTotal += layout;
+            paintTotal += watch.Elapsed.TotalMilliseconds - layout;
+            return watch.Elapsed.TotalMilliseconds;
+        }
+        foreach (string pass in new[] { "first visit", "second visit" })
+        {
+            var times = new List<string>();
+            foreach (Panel page in tabs.TabPages)
+                times.Add($"{page.Text} {Frame(() => tabs.SelectedTab = page):0} ms");
+            report.AppendLine($"Page switch ({pass}): " + string.Join(", ", times) + $"  [layout {layoutTotal:0} ms, paint {paintTotal:0} ms]");
+            layoutTotal = paintTotal = 0;
+        }
+        // Switching after the window changed size makes every page lay out again.
+        Size = new Size(1040, 800);
+        Application.DoEvents();
+        var afterResize = new List<string>();
+        foreach (Panel page in tabs.TabPages)
+            afterResize.Add($"{page.Text} {Frame(() => tabs.SelectedTab = page):0} ms");
+        report.AppendLine("Page switch (after resize): " + string.Join(", ", afterResize));
+        foreach (Panel page in new[] { modelPage, networkPage })
+        {
+            tabs.SelectedTab = page;
+            Application.DoEvents();
+            var steps = new List<double>();
+            for (int w = 1000; w <= 1500; w += 12) steps.Add(Frame(() => Size = new Size(w, 820)));
+            for (int w = 1500; w >= 1000; w -= 12) steps.Add(Frame(() => Size = new Size(w, 820)));
+            steps.Sort();
+            report.AppendLine($"Resize on {page.Text}: {steps.Count} steps, median {steps[steps.Count / 2]:0.0} ms, 90th {steps[steps.Count * 9 / 10]:0.0} ms, worst {steps[^1]:0.0} ms (~{1000 / Math.Max(1, steps[steps.Count / 2]):0} fps)  [layout {layoutTotal / steps.Count:0.0} ms, paint {paintTotal / steps.Count:0.0} ms per step]");
+            layoutTotal = paintTotal = 0;
+            // The same drag as the user does it (ResizeBegin..ResizeEnd): content reflows at most every 80 ms.
+            ThemedScrollHost.LiveResize = true;
+            var live = new List<double>();
+            for (int w = 1000; w <= 1500; w += 12) live.Add(Frame(() => Size = new Size(w, 820)));
+            for (int w = 1500; w >= 1000; w -= 12) live.Add(Frame(() => Size = new Size(w, 820)));
+            double release = Frame(EndLiveResize);
+            live.Sort();
+            report.AppendLine($"Live drag on {page.Text}: median {live[live.Count / 2]:0.0} ms (~{1000 / Math.Max(1, live[live.Count / 2]):0} fps), 90th {live[live.Count * 9 / 10]:0.0} ms; reflow on release {release:0} ms");
+            layoutTotal = paintTotal = 0;
+        }
+        return report.ToString();
+    }
     internal void RenderForTest(string dir, float scale)
     {
         hardware = Hardware.Detect();
@@ -2097,10 +2787,10 @@ public sealed class MainForm : Form
         CaptureFonts(this);
         foreach (var pair in fonts)
             pair.Key.Font = new Font(pair.Value.FontFamily, pair.Value.Size * fontScale, pair.Value.Style);
-        Size = new Size((int)(900 * scale), (int)(780 * scale));
+        Size = new Size((int)(1000 * scale), (int)(780 * scale));
         VerifyDropdownsForTest(Path.Combine(dir, "dropdowns-" + scale), (int)Math.Round(96 * scale));
         VerifyCacheInteractionForTest();
-        foreach (TabPage page in tabs.TabPages)
+        foreach (Panel page in tabs.TabPages)
         {
             tabs.SelectedTab = page;
             PerformLayout();
@@ -2113,13 +2803,13 @@ public sealed class MainForm : Form
         if (scale == 1)
         {
             tabs.SelectedIndex = 0;
-            foreach (var size in new[] { new Size(700, 600), new Size(823, 747), new Size(1000, 900) })
+            foreach (var size in new[] { new Size(1000, 640), new Size(1100, 780), new Size(1500, 900) })
             {
                 Size = size;
                 PerformLayout();
                 Application.DoEvents();
                 VerifyLayout(this);
-                if (size.Width >= 823)
+                if (size.Width >= 1000)
                 {
                     VerifyNoHorizontalPageScroll(this);
                     VerifyHorizontalContainment(tabs.SelectedTab!);
@@ -2138,7 +2828,7 @@ public sealed class MainForm : Form
                 DrawToBitmap(bmp, new Rectangle(0, 0, Width, Height));
                 bmp.Save(Path.Combine(dir, $"ui-theme-{name}.png"));
             }
-            Size = new Size(900, 780);
+            Size = new Size(1000, 780);
             tabs.SelectedIndex = 0;
             PerformLayout();
             Application.DoEvents();
@@ -2167,7 +2857,7 @@ public sealed class MainForm : Form
             UpdateConditionalControls();
             RefreshEstimates();
             CaptureState("ui-custom-memory.png");
-            tabs.SelectedIndex = 1;
+            tabs.SelectedTab = advancedPage;
             acceleration.SelectedItem = "Off";
             ngram.SelectedItem = "ngram-mod";
             if (renderProfile != null) { renderProfile.Acceleration = "Off"; renderProfile.Ngram = "ngram-mod"; }
@@ -2265,7 +2955,7 @@ public sealed class MainForm : Form
     }
     static void VerifyLayout(Control parent)
     {
-        if (parent is TableLayoutPanel or FlowLayoutPanel)
+        if (parent is TableLayoutPanel or FlowLayoutPanel or Box)
         {
             var children = parent.Controls.Cast<Control>().Where(c => c.Visible).ToArray();
             for (int i = 0; i < children.Length; i++)

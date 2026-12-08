@@ -33,6 +33,23 @@ public static class SelfTests
             return 1;
         }
     }
+    // --perf-test <output> [model.gguf]: page switching and resize timings in an isolated settings folder.
+    public static int Performance(string output, string? model)
+    {
+        Directory.CreateDirectory(output);
+        var store = new ConfigStore(Path.Combine(output, "data-" + Guid.NewGuid().ToString("N")), false);
+        if (model != null && File.Exists(model))
+        {
+            var p = new Profile { Name = Path.GetFileNameWithoutExtension(model), Path = model };
+            store.Value.Models.Add(p);
+            store.Value.ActiveId = p.Id;
+        }
+        var engine = new EngineManager(AppContext.BaseDirectory, store.Root);
+        using var form = new MainForm(store, engine, true);
+        string report = form.PerformanceForTest();
+        File.WriteAllText(Path.Combine(output, "performance.txt"), report);
+        return 0;
+    }
     public static async Task<int> RepairFlashNext(string modelPath, string mtpPath)
     {
         var model = GgufInspector.Inspect(modelPath);
@@ -408,7 +425,7 @@ public static class SelfTests
             var reloaded = new ConfigStore(pruneStore.Root, false).Value;
             string polyRoot = Path.Combine(root, "polystrata");
             Directory.CreateDirectory(polyRoot);
-            string shard = @"C:\AI\Models\Qwen 3.8 Flash\Qwen3.8-Flash-Next-UD-IQ4_XS-00001-of-00003.gguf";
+            string shard = @"C:\Models\Qwen 3.8 Flash\Qwen3.8-Flash-Next-UD-IQ4_XS-00001-of-00003.gguf";
             string polyConfig = Path.Combine(polyRoot, "strata-unsloth-iq4xs.json");
             File.WriteAllText(polyConfig, new JsonObject { ["exe"] = "engine/strata.exe", ["args"] = new JsonArray("--gguf", shard.Replace("00001-of", "00002-of")), ["aliases"] = new JsonArray("flash") }.ToJsonString());
             File.WriteAllText(Path.Combine(polyRoot, "strata-unsloth-iq4xs.shared-settings.json"), "{\"temperature\":1}");
@@ -419,6 +436,31 @@ public static class SelfTests
             Check("PolyStrata run configs are found and matched to any shard of the GGUF; settings files are not configs",
                 PolyStrata.Configs(polyRoot).Count() == 2 && PolyStrata.MatchConfig(polyRoot, shard) == polyConfig
                 && PolyStrata.MatchConfig(polyRoot, @"E:\x\unrelated.gguf") == null);
+            // Setup's own layout: the model as --native and as the vision encoder's text model, beside its mmproj.
+            string onlyRoot = Path.Combine(root, "polystrata-one-config");
+            Directory.CreateDirectory(onlyRoot);
+            string huihuiShard = @"C:\Models\Huihui Qwen 3.8 Flash V2\Qwen3.8-Flash-Next-UD-IQ4_XS-00001-of-00003.gguf";
+            string swiftShard = @"C:\Models\Swift 1.5 Heretic V2\IQ4_XS\Swift-1.5-Qwen3.8-Flash-Next-Heretic-V2-IQ4_XS-plus-00001-of-00006.gguf";
+            string huihuiConfig = Path.Combine(onlyRoot, "strata-huihui-v2-ud-iq4_xs.json");
+            File.WriteAllText(huihuiConfig, new JsonObject
+            {
+                ["exe"] = @"C:\PolyStrata\engine\strata.exe",
+                ["args"] = new JsonArray("--pack", @"C:\PolyStrata-data\packs\huihui-v2-ud-iq4_xs", "--native", huihuiShard, "--max-context", "262144"),
+                ["vision"] = new JsonObject { ["mmproj"] = @"C:\Models\Huihui Qwen 3.8 Flash V2\mmproj-Qwen3.8-Flash-Next-BF16.gguf", ["model"] = huihuiShard }
+            }.ToJsonString());
+            Check("A PolyStrata run config is matched only to the GGUF it loads, even when it is the only config",
+                PolyStrata.MatchConfig(onlyRoot, huihuiShard.Replace("00001-of", "00003-of")) == huihuiConfig
+                && PolyStrata.MatchConfig(onlyRoot, swiftShard) == null
+                && PolyStrata.MatchConfig(onlyRoot, @"C:\Models\Qwen 3.8 Flash\Qwen3.8-Flash-Next-UD-IQ4_XS-00001-of-00003.gguf") == null
+                && PolyStrata.MatchConfig(onlyRoot, @"C:\Models\Huihui Qwen 3.8 Flash V2\Qwen3.8-Flash-Next-UD-Q4_K_M-00001-of-00003.gguf") == null
+                && PolyStrata.MatchConfig(onlyRoot, @"C:\Models\Huihui Qwen 3.8 Flash V2\mmproj-Qwen3.8-Flash-Next-BF16.gguf") == null);
+            Check("A saved PolyStrata run config that loads another model is not launched; one that loads this model is",
+                PolyStrata.LaunchConfig(onlyRoot, huihuiConfig, swiftShard) == null
+                && PolyStrata.LaunchConfig(onlyRoot, huihuiConfig, huihuiShard) == huihuiConfig
+                && PolyStrata.LaunchConfig(onlyRoot, Path.Combine(onlyRoot, "strata-deleted.json"), huihuiShard) == huihuiConfig);
+            Check("The missing-run-config message names PolyStrata's setup for this model's own files",
+                PolyStrata.NoConfigProblem(swiftShard).Contains(@"--custom-gguf ""C:\Models\Swift 1.5 Heretic V2\IQ4_XS""", StringComparison.Ordinal)
+                && PolyStrata.NoConfigProblem(@"D:\m\single.gguf").Contains(@"--custom-gguf ""D:\m\single.gguf""", StringComparison.Ordinal));
             PolyStrata.EnsureAlias(polyConfig, "local-abc");
             PolyStrata.EnsureAlias(polyConfig, "local-abc");
             var aliases = JsonNode.Parse(File.ReadAllText(polyConfig))!["aliases"]!.AsArray().Select(x => x!.GetValue<string>()).ToArray();
@@ -492,7 +534,28 @@ public static class SelfTests
                 && basaltArgs[basaltArgs.IndexOf("--max-context") + 1] == "65536"
                 && basaltArgs[basaltArgs.IndexOf("--spec") + 1] == "8"
                 && basaltArgs[basaltArgs.IndexOf("--port") + 1] == "8123"
-                && basaltArgs[basaltArgs.IndexOf("--api-key") + 1] == "fixture-key");
+                && basaltArgs[basaltArgs.IndexOf("--api-key") + 1] == "fixture-key"
+                && basaltArgs[basaltArgs.IndexOf("--conversation-cache-disk-mib") + 1] == Basalt.ConversationCacheDiskMib.ToString()
+                && basaltArgs[basaltArgs.IndexOf("--vram-reserve-mib") + 1] == Basalt.VramReserveMib.ToString());
+            basaltProfile.Options["PolyParallelSlots"] = 3;
+            var oldServerArgs = Basalt.Arguments(basaltSettings, basaltProfile);
+            File.WriteAllText(Path.Combine(basaltRoot, "serve", "config.py"), "ap.add_argument(\"--max-running\", type=int)");
+            var poolServerArgs = Basalt.Arguments(basaltSettings, basaltProfile);
+            File.Delete(Path.Combine(basaltRoot, "serve", "config.py"));
+            Check("Basalt slots: --parallel for a 0.3 server, --max-running for a 0.5+ KV-pool server, and both fit max_tokens",
+                oldServerArgs[oldServerArgs.IndexOf("--parallel") + 1] == "3" && !oldServerArgs.Contains("--max-running")
+                && poolServerArgs[poolServerArgs.IndexOf("--max-running") + 1] == "3" && !poolServerArgs.Contains("--parallel")
+                && oldServerArgs.Contains("--fit-max-tokens") && poolServerArgs.Contains("--fit-max-tokens"));
+            basaltProfile.Options["PolyParallelSlots"] = 1;
+            var qwen4Ple = new ModelInfo { Architecture = "qwen4exp", HasPle = true, PleParameters = 20_480_458_752 };
+            var flashNextPle = new ModelInfo { Architecture = "qwen4exp", HasPle = true, PleParameters = 49_281_105_920 };
+            var pleArgs = Basalt.Arguments(basaltSettings, basaltProfile, qwen4Ple, 94);
+            Check("Basalt locks a small n-gram table in RAM and leaves a large one, or one on a small PC, on the SSD",
+                pleArgs[pleArgs.IndexOf("--ple-io") + 1] == "ram"
+                && !Basalt.Arguments(basaltSettings, basaltProfile, flashNextPle, 94).Contains("--ple-io")
+                && !Basalt.Arguments(basaltSettings, basaltProfile, qwen4Ple, 64).Contains("--ple-io")
+                && !Basalt.Arguments(basaltSettings, basaltProfile, new ModelInfo { Architecture = "qwen4exp" }, 94).Contains("--ple-io")
+                && !basaltArgs.Contains("--ple-io"));
             string badBasaltPack = Path.Combine(root, "incomplete.basalt");
             File.Copy(basaltPack, badBasaltPack);
             using (var fs = new FileStream(badBasaltPack, FileMode.Open, FileAccess.Write))
@@ -509,6 +572,17 @@ public static class SelfTests
             using var missingBasaltStatus = JsonDocument.Parse("{}");
             Check("Basalt is ready only after its model reports loaded", !Basalt.ModelLoaded(loadingBasalt.RootElement)
                 && Basalt.ModelLoaded(loadedBasalt.RootElement) && !Basalt.ModelLoaded(missingBasaltStatus.RootElement));
+            // A server a script started for one of the launcher's models (Basalt reports its pack, here under a differently
+            // cased name) must be recognised so Stop / Unload can end it; a stranger's model never is.
+            var liveQwen4 = new Profile { Name = "Qwen4", RuntimeId = Basalt.Runtime, Path = Path.Combine(basaltRoot, "qwen4.gguf"), BasaltPack = basaltPack, Alias = "qwen4-35b-a3b" };
+            var liveLlama = new Profile { Name = "Llama", Path = Path.Combine(basaltRoot, "llama.gguf"), Alias = "llama-model" };
+            var liveProfiles = new[] { liveLlama, liveQwen4 };
+            Check("A running server is matched to its profile by model file or by alias in any case",
+                RuntimeManager.MatchLiveProfile(liveProfiles, new[] { "Qwen4-35B-A3B" }, basaltPack) == liveQwen4
+                && RuntimeManager.MatchLiveProfile(liveProfiles, new[] { "qwen4" }, basaltPack) == liveQwen4
+                && RuntimeManager.MatchLiveProfile(liveProfiles, new[] { "LLAMA-MODEL" }, "") == liveLlama
+                && RuntimeManager.MatchLiveProfile(liveProfiles, new[] { "llama-model" }, Path.Combine(basaltRoot, "other.gguf")) == null
+                && RuntimeManager.MatchLiveProfile(liveProfiles, new[] { "someone-else" }, "") == null);
             Check("A detached server is recorded as the process that owns the port: a venv stub's direct child, never a stranger",
                 RuntimeManager.ServerProcessId(100, 100, 1) == 100 && RuntimeManager.ServerProcessId(100, 200, 100) == 200
                 && RuntimeManager.ServerProcessId(100, 200, 999) == 100 && RuntimeManager.ServerProcessId(100, null, null) == 100);
@@ -629,7 +703,7 @@ public static class SelfTests
             Check("Installed server build metadata parses", serverVersionParsed && serverBuild == 10549);
             var engine = new EngineManager(AppContext.BaseDirectory, root);
             var probe = await engine.Inspect("CPU");
-            Check("Bundled CPU runtime starts", probe.Version.Contains("10549"));
+            Check("Bundled CPU runtime starts", probe.Version.Contains("12973"));
             p.Acceleration = "Off";
             p.Ngram = "Off";
             var plain = Arguments.Build(p, store.Value, model, "CPU", probe.Help);
@@ -766,7 +840,7 @@ public static class SelfTests
                 Check("A new qwen4exp model follows an upstream engine that implements it, and is pinned only when it does not",
                     engine.EnsureCompatibleProfile(futureQwen4Profile, futureQwen4) != bundledKnowsQwen4exp
                     && futureQwen4Profile.RuntimeId == (bundledKnowsQwen4exp ? EngineManager.BundledRuntime : EngineManager.FlashNextRuntime));
-                Check("Architecture detection matches exact names only", !engine.BundledSupportsArchitecture("qwen4") && !engine.BundledSupportsArchitecture("wen4exp"));
+                Check("Architecture detection matches exact names only", !engine.BundledSupportsArchitecture("qwen4e") && !engine.BundledSupportsArchitecture("wen4exp") && !engine.BundledSupportsArchitecture("qwen4ex"));
                 var optimizedFlash = new Profile();
                 var roomyFlash = new ModelInfo { Architecture = "qwen4exp", NativeContext = 262144, Layers = 48, KvHeads = 2, KeyLength = 256, ValueLength = 256, FullAttentionInterval = 4, Bytes = 111_334_654_784L, HasPle = true };
                 var roomyHardware = new Hardware { RamGiB = 96, AvailableRamGiB = 78, Gpus = new() { new("RTX 5090", "NVIDIA", 31.8, 30, false) } };
@@ -871,8 +945,8 @@ public static class SelfTests
             }
             if (args.Contains("--legacy"))
             {
-                store.Import(@"C:\AI\Models\Qwen3.8-Local.json");
-                var legacy = JsonNode.Parse(File.ReadAllText(@"C:\AI\Models\Qwen3.8-Local.json"))!.AsObject();
+                store.Import(@"C:\Models\Qwen3.8-Local.json");
+                var legacy = JsonNode.Parse(File.ReadAllText(@"C:\Models\Qwen3.8-Local.json"))!.AsObject();
                 var selected = store.Value.Models.Single(x => x.Id == store.Value.ActiveId);
                 Check("All existing profiles imported", store.Value.Models.Count == legacy["Models"]!.AsArray().Count);
                 Check("Current Qwen settings retained", selected.Options.I("ContextSize") == legacy.I("ContextSize") && selected.Options.S("CacheK") == legacy.S("CacheK") && selected.Alias == legacy.S("ModelAlias") && store.Value.ApiKey == legacy.S("ApiKey") && store.Value.Lan == legacy.B("LanAccess"));
@@ -1271,7 +1345,7 @@ public static class SelfTests
                     store.Save();
                 }
                 if (args.Contains("--legacy"))
-                    store.Import(@"C:\AI\Models\Qwen3.8-Local.json");
+                    store.Import(@"C:\Models\Qwen3.8-Local.json");
                 // Rendering must stay on a fresh STA UI thread after asynchronous service tests.
                 Exception? renderingError = null;
                 var t = new Thread(() => { try { foreach (float scale in new[] { 1f, 1.25f, 1.5f, 1.75f, 2f }) { using var form = new MainForm(store, engine, true); form.RenderForTest(output, scale); form.Dispose(); } } catch (Exception ex) { renderingError = ex; } });
@@ -1280,7 +1354,7 @@ public static class SelfTests
                 t.Join();
                 if (renderingError != null)
                     throw renderingError;
-                Check("Rendered all five pages at 100/125/150/175/200 percent", true);
+                Check("Rendered all pages at 100/125/150/175/200 percent", true);
             }
             File.WriteAllText(Path.Combine(output, "test-results.json"), JsonSerializer.Serialize(results, new JsonSerializerOptions { WriteIndented = true }));
             return 0;

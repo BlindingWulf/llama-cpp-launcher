@@ -4,11 +4,23 @@ Set-Location $PSScriptRoot
 $env:DOTNET_CLI_TELEMETRY_OPTOUT='1'
 $env:DOTNET_SKIP_FIRST_TIME_EXPERIENCE='1'
 $lock=Get-Content dependencies.lock.json -Raw|ConvertFrom-Json
+# One version for the app, the MSI, the bundle and the release folder: the project file's <Version>.
+$version=(Select-Xml -Path src\Launcher.csproj -XPath '//Version').Node.InnerText
+if($version -notmatch '^\d+\.\d+\.\d+$'){throw "Unexpected version in Launcher.csproj: $version"}
 New-Item -ItemType Directory -Force .tools,dist|Out-Null
 $releaseStage=Join-Path $PSScriptRoot ('.tools\clean-release-'+[Guid]::NewGuid().ToString('N'))
 New-Item -ItemType Directory -Path $releaseStage|Out-Null
 $verifiedRuntimeStage=Join-Path $PSScriptRoot ('.tools\verified-runtime-'+[Guid]::NewGuid().ToString('N'))
 New-Item -ItemType Directory -Path $verifiedRuntimeStage|Out-Null
+function Remove-ToolsDirectory([string]$Path){
+    # Only ever deletes a real (non-link) directory directly inside .tools.
+    if(-not(Test-Path -LiteralPath $Path)){return}
+    $toolsRoot=[IO.Path]::GetFullPath((Join-Path $PSScriptRoot '.tools'))+[IO.Path]::DirectorySeparatorChar
+    $full=[IO.Path]::GetFullPath($Path)
+    if(-not $full.StartsWith($toolsRoot,[StringComparison]::OrdinalIgnoreCase) -or $full.Length -le $toolsRoot.Length){throw "Refusing to remove outside .tools: $full"}
+    if((Get-Item -LiteralPath $full).Attributes -band [IO.FileAttributes]::ReparsePoint){throw "Refusing to remove a link: $full"}
+    Remove-Item -LiteralPath $full -Recurse -Force
+}
 function Fetch-Verified([string]$Url,[string]$Path,[string]$Sha256){
     if(-not(Test-Path -LiteralPath $Path)){Invoke-WebRequest $Url -OutFile $Path}
     if((Get-FileHash -LiteralPath $Path -Algorithm SHA256).Hash -ne $Sha256){throw "Dependency hash mismatch: $Path"}
@@ -33,6 +45,8 @@ foreach($backend in @('cpu','cuda','vulkan')){
     $destination="$releaseStage\runtime\bundled\$backend";New-Item -ItemType Directory -Force $destination|Out-Null
     Get-ChildItem "$verifiedRuntimeStage\$backend" -File | Where-Object {$_.Extension -eq '.dll' -or $_.Name -eq 'llama-server.exe' -or $_.Name -like 'LICENSE*'} | Copy-Item -Destination $destination -Force
 }
+# The extracted engine archives are only needed for the copy above; the verified zips stay in .tools.
+Remove-ToolsDirectory $verifiedRuntimeStage
 $experimentalSource='runtime\experimental\turboquant-cuda-b10726'
 $experimentalDestination="$releaseStage\runtime\experimental\turboquant-cuda-b10726"
 if(-not(Test-Path -LiteralPath "$experimentalSource\runtime-manifest.json")){throw 'Experimental TurboQuant runtime has not been built and verified.'}
@@ -57,10 +71,10 @@ if(-not $SkipTests){
     if($LASTEXITCODE){throw 'Application self-tests failed; inspect .tools\acceptance\test-results.json'}
 }
 if(-not $SkipInstaller){
-    & $wix build installer\Package.wxs -arch x64 -d "PublishDir=$releaseStage" -o '.tools\Launcher.msi' -pdbtype none -sw1076 -cc '.tools\cabcache'
+    & $wix build installer\Package.wxs -arch x64 -d "PublishDir=$releaseStage" -d "Version=$version" -o '.tools\Launcher.msi' -pdbtype none -sw1076 -cc '.tools\cabcache'
     if($LASTEXITCODE){throw 'MSI build failed'}
     $bal=Join-Path $PSScriptRoot ".wix\extensions\WixToolset.Bal.wixext\$($lock.wixVersion)\wixext5\WixToolset.BootstrapperApplications.wixext.dll"
-    & $wix build installer\Bundle.wxs -arch x64 -ext $bal -ext WixToolset.Util.wixext -d "LicenseFile=$PSScriptRoot\installer\license.rtf" -d "VCRedist=$PSScriptRoot\.tools\vc_redist.x64.exe" -d "Package=$PSScriptRoot\.tools\Launcher.msi" -o '.tools\LlamaLauncherInstaller.exe' -pdbtype none
+    & $wix build installer\Bundle.wxs -arch x64 -ext $bal -ext WixToolset.Util.wixext -d "Version=$version" -d "LicenseFile=$PSScriptRoot\installer\license.rtf" -d "VCRedist=$PSScriptRoot\.tools\vc_redist.x64.exe" -d "Package=$PSScriptRoot\.tools\Launcher.msi" -o '.tools\LlamaLauncherInstaller.exe' -pdbtype none
     if($LASTEXITCODE){throw 'Installer bundle build failed'}
     $hash=(Get-FileHash '.tools\LlamaLauncherInstaller.exe' -Algorithm SHA256).Hash
     "internal static class SetupHash { internal const string Value = `"$hash`"; }" | Set-Content '.tools\SetupHash.cs'
@@ -81,7 +95,7 @@ try{
     foreach($file in $files){$relative=[IO.Path]::GetRelativePath($PSScriptRoot,$file.FullName).Replace('\','/');[IO.Compression.ZipFileExtensions]::CreateEntryFromFile($zip,$file.FullName,$relative,[IO.Compression.CompressionLevel]::Optimal)|Out-Null}
 }finally{$zip.Dispose()}
 $installed=(Get-ChildItem $releaseStage -File -Recurse|Measure-Object Length -Sum).Sum
-$report=@("llama.cpp Launcher build report","Application version: 1.2.4","Recovery engine: b10549 / b2e5e9b28; CPU, CUDA 13.3, Vulkan x64","Experimental engine: b10726 / 407f3237; Flash-Next, combined speculation, native TurboQuant, CUDA 13.3 sm_120a",".NET runtime: 8.0.28 (self-contained); SDK 8.0.425","Installer: WiX 5.0.2, SHA-256 verified .NET Framework setup host","Build: pwsh -File build.ps1","Installed payload bytes: $installed","Installed payload MiB: $([math]::Round($installed/1MB,2))")
+$report=@("llama.cpp Launcher build report","Application version: $version","Recovery engine: b12973 / 59b716523; CPU, CUDA 13.5, Vulkan x64","Experimental engine: b10726 / 407f3237; Flash-Next, combined speculation, native TurboQuant, CUDA 13.3 sm_120a",".NET runtime: 8.0.28 (self-contained); SDK 8.0.425","Installer: WiX 5.0.2, SHA-256 verified .NET Framework setup host","Build: pwsh -File build.ps1","Installed payload bytes: $installed","Installed payload MiB: $([math]::Round($installed/1MB,2))")
 foreach($name in @('Setup.exe','source.zip')){if(Test-Path "dist\$name"){$item=Get-Item "dist\$name";$report+="$name bytes: $($item.Length)";$report+="$name SHA-256: $((Get-FileHash $item.FullName -Algorithm SHA256).Hash)"}}
 $report+='';$report+='Release packaging: fresh staging directory; allowlisted payload; no saved settings, keys, model profiles, logs or screenshots.'
 $report+='Fresh launch: LAN off, update checks off, no auto-import, newly generated API key.'
@@ -91,7 +105,9 @@ if(Test-Path -LiteralPath $publishDestination){
     $resolvedPublish=[IO.Path]::GetFullPath($publishDestination)
     if($resolvedPublish -ne (Join-Path $PSScriptRoot 'publish')){throw 'Unexpected publish path.'}
     if((Get-Item -LiteralPath $publishDestination).Attributes -band [IO.FileAttributes]::ReparsePoint){throw 'Publish output must not be a link.'}
-    Move-Item -LiteralPath $publishDestination -Destination (Join-Path $PSScriptRoot ('.tools\publish-before-clean-'+[Guid]::NewGuid().ToString('N')))
+    # Keep exactly one rollback copy instead of one per build.
+    Remove-ToolsDirectory (Join-Path $PSScriptRoot '.tools\publish-previous')
+    Move-Item -LiteralPath $publishDestination -Destination (Join-Path $PSScriptRoot '.tools\publish-previous')
 }
 Move-Item -LiteralPath $releaseStage -Destination $publishDestination
 $report | Set-Content dist\build-report.txt
@@ -100,11 +116,12 @@ New-Item -ItemType Directory -Path $shareStage|Out-Null
 Copy-Item dist\Setup.exe,dist\source.zip,dist\build-report.txt,docs\INSTALL.md -Destination $shareStage
 $checksums=Get-ChildItem -LiteralPath $shareStage -File|Sort-Object Name|ForEach-Object {"$((Get-FileHash -LiteralPath $_.FullName -Algorithm SHA256).Hash)  $($_.Name)"}
 $checksums|Set-Content (Join-Path $shareStage 'SHA256SUMS.txt')
-$shareDestination=Join-Path $PSScriptRoot 'dist\clean-release-1.2.4'
+$shareDestination=Join-Path $PSScriptRoot "dist\clean-release-$version"
 if(Test-Path -LiteralPath $shareDestination){
     if((Get-Item -LiteralPath $shareDestination).Attributes -band [IO.FileAttributes]::ReparsePoint){throw 'Share output must not be a link.'}
-    if([IO.Path]::GetFullPath($shareDestination) -ne (Join-Path $PSScriptRoot 'dist\clean-release-1.2.4')){throw 'Unexpected share path.'}
-    Move-Item -LiteralPath $shareDestination -Destination (Join-Path $PSScriptRoot ('.tools\share-before-clean-'+[Guid]::NewGuid().ToString('N')))
+    if([IO.Path]::GetFullPath($shareDestination) -ne (Join-Path $PSScriptRoot "dist\clean-release-$version")){throw 'Unexpected share path.'}
+    Remove-ToolsDirectory (Join-Path $PSScriptRoot '.tools\share-previous')
+    Move-Item -LiteralPath $shareDestination -Destination (Join-Path $PSScriptRoot '.tools\share-previous')
 }
 Move-Item -LiteralPath $shareStage -Destination $shareDestination
-Write-Output 'Build complete: dist\clean-release-1.2.4 (share only this folder).'
+Write-Output "Build complete: dist\clean-release-$version (share only this folder)."

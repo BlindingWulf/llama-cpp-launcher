@@ -51,8 +51,17 @@ public sealed class EngineManager
             }
             catch { state = new(); }
     }
+    // Resolves a custom engine ID ("Custom: <name>") to its folder; set by the window from the settings.
+    public Func<string, string?>? CustomFolder { get; set; }
     public string RootFor(Profile? profile)
     {
+        if (profile != null && CustomEngine.IsCustom(profile.RuntimeId))
+        {
+            string? folder = CustomFolder?.Invoke(profile.RuntimeId);
+            if (string.IsNullOrWhiteSpace(folder) || !Directory.Exists(folder))
+                throw new DirectoryNotFoundException($"The folder of the custom engine \"{CustomEngine.NameOf(profile.RuntimeId)}\" was not found. Add it again on the Engines page.");
+            return folder;
+        }
         if (profile?.RuntimeId == FlashNextRuntime)
         {
             if (!Directory.Exists(ExperimentalRoot))
@@ -93,7 +102,8 @@ public sealed class EngineManager
     {
         // PolyStrata has its own architecture support and must never be redirected
         // based on the capabilities of the bundled llama.cpp engine.
-        if (profile.RuntimeId == PolyStrata.Runtime || profile.RuntimeId == Basalt.Runtime)
+        // A custom engine is the user's explicit choice of build, so it is never redirected either.
+        if (profile.RuntimeId == PolyStrata.Runtime || profile.RuntimeId == Basalt.Runtime || CustomEngine.IsCustom(profile.RuntimeId))
             return false;
         if (!RequiresExperimentalRuntime(model))
             return false;
@@ -262,7 +272,7 @@ public sealed class EngineManager
         {
             Timeout = Timeout.InfiniteTimeSpan
         };
-        http.DefaultRequestHeaders.UserAgent.ParseAdd("LlamaLauncher/1.2.4");
+        http.DefaultRequestHeaders.UserAgent.ParseAdd("LlamaLauncher/" + (typeof(EngineManager).Assembly.GetName().Version?.ToString(3) ?? "1"));
         http.DefaultRequestHeaders.Accept.ParseAdd("application/vnd.github+json");
         return http;
     }

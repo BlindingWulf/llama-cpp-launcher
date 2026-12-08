@@ -14,6 +14,8 @@ internal static class Program
             catch { return 1; }
         }
         ApplicationConfiguration.Initialize();
+        if (args.Length is 2 or 3 && args[0] == "--perf-test")
+            return SelfTests.Performance(args[1], args.Length == 3 ? args[2] : null);
         if (args.Length == 2 && args[0] == "--dropdown-test")
             return SelfTests.Dropdowns(args[1]);
         if (args.Length == 3 && args[0] == "--ownership-host")

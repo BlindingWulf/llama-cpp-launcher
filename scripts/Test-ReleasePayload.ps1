@@ -17,7 +17,7 @@ foreach ($file in $files) {
         throw "Private or development file in release: $relative"
     }
     if ($file.Extension -eq '.json' -and $relative -notin $allowedJson) { throw "Unexpected JSON in release: $relative" }
-    $allowed = $relative -in @('LICENSE', 'README.md', 'INSTALL.md') -or $relative -in $allowedJson -or
+    $allowed = $relative -in @('LICENSE', 'README.md', 'INSTALL.md', 'ollama/ollama_shim.py') -or $relative -in $allowedJson -or
         ($relative -match '^licenses/' -and ($file.Extension -in '.txt', '.md', '.html' -or $file.Name -like '*LICENSE*')) -or
         ($relative -match '^runtime/(bundled/(cpu|cuda|vulkan)|experimental/turboquant-cuda-b10726)/[^/]+$' -and
             ($file.Extension -eq '.dll' -or $file.Name -eq 'llama-server.exe' -or $file.Name -like 'LICENSE*')) -or

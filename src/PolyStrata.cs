@@ -80,21 +80,55 @@ public static class PolyStrata
                 yield return file;
         }
     }
-    // The config whose engine arguments name this GGUF (any shard) or its folder; with a single config, that one.
-    public static string? MatchConfig(string root, string ggufPath)
+    static readonly System.Text.RegularExpressions.Regex Shard = new(@"-\d{5}-of-\d{5}\.gguf$", System.Text.RegularExpressions.RegexOptions.IgnoreCase);
+    // A model is its folder and file name without the shard number, so every shard of it is the same model, while a
+    // file of the same name in another folder (an official release and its fine-tune) or another quant is not.
+    static string? ModelKey(string ggufPath)
     {
-        var configs = Configs(root).ToList();
-        string file = Path.GetFileName(ggufPath);
-        string stem = System.Text.RegularExpressions.Regex.Replace(file, @"-\d{5}-of-\d{5}\.gguf$", "", System.Text.RegularExpressions.RegexOptions.IgnoreCase);
-        string folder = Path.GetDirectoryName(Path.GetFullPath(ggufPath)) ?? "";
-        foreach (var config in configs)
+        try
         {
-            string text = File.ReadAllText(config).Replace("\\\\", "\\").Replace('/', '\\');
-            if (text.Contains(stem, StringComparison.OrdinalIgnoreCase)
-                || (folder.Length > 3 && text.Contains(folder, StringComparison.OrdinalIgnoreCase)))
-                return config;
+            string full = Path.GetFullPath(ggufPath.Trim());
+            string name = Path.GetFileName(full);
+            name = Shard.IsMatch(name) ? Shard.Replace(name, "") : Path.GetFileNameWithoutExtension(name);
+            return Path.Combine(Path.GetDirectoryName(full) ?? "", name);
         }
-        return configs.Count == 1 ? configs[0] : null;
+        catch (Exception ex) when (ex is ArgumentException or NotSupportedException or PathTooLongException) { return null; }
+    }
+    // Every model .gguf a run config names: setup writes the model as --native or --model and as the vision encoder's
+    // text model. The vision encoder's "mmproj" is its projector, not a model.
+    static IEnumerable<string> GgufPaths(JsonNode? node) => node switch
+    {
+        JsonObject o => o.Where(kv => !kv.Key.Equals("mmproj", StringComparison.OrdinalIgnoreCase)).SelectMany(kv => GgufPaths(kv.Value)),
+        JsonArray a => a.SelectMany(GgufPaths),
+        JsonValue v when v.TryGetValue(out string? s) && s.EndsWith(".gguf", StringComparison.OrdinalIgnoreCase) => new[] { s },
+        _ => Enumerable.Empty<string>()
+    };
+    // Whether this run config loads this GGUF. A config made for another model is never borrowed: PolyStrata would
+    // start that other model under this profile, or fail once that model's files are gone.
+    public static bool Loads(string config, string ggufPath)
+    {
+        if (ModelKey(ggufPath) is not string key)
+            return false;
+        JsonNode? o;
+        try { o = JsonNode.Parse(File.ReadAllText(config)); }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or System.Text.Json.JsonException or ArgumentException) { return false; }
+        // Relative paths are relative to the folder PolyStrata runs in.
+        string cwd = o?["cwd"] is JsonValue c && c.TryGetValue(out string? d) && Path.IsPathRooted(d) ? d : Path.GetDirectoryName(Path.GetFullPath(config)) ?? "";
+        return GgufPaths(o).Any(p => string.Equals(ModelKey(Path.Combine(cwd, p)), key, StringComparison.OrdinalIgnoreCase));
+    }
+    // The run config that loads this GGUF (any shard); null when PolyStrata's setup has not been run for it.
+    public static string? MatchConfig(string root, string ggufPath) =>
+        Configs(root).FirstOrDefault(c => Loads(c, ggufPath));
+    // The run config to start this model with: the saved one while it still loads this GGUF, else the one that does
+    // (setup run since the engine was chosen). Null when none does, including when the saved one is another model's.
+    public static string? LaunchConfig(string root, string saved, string ggufPath) =>
+        !string.IsNullOrWhiteSpace(saved) && File.Exists(saved) && Loads(saved, ggufPath) ? saved : MatchConfig(root, ggufPath);
+    // Setup's --custom-gguf reads the model's own headers, so it also takes fine-tunes, which --gguf-dir refuses (their
+    // checksums are not the release files'). A split model is given as its folder so that setup reads every shard.
+    public static string NoConfigProblem(string ggufPath)
+    {
+        string target = Shard.IsMatch(Path.GetFileName(ggufPath)) ? Path.GetDirectoryName(ggufPath) ?? ggufPath : ggufPath;
+        return $"PolyStrata has no run config for this model yet. In the PolyStrata folder, run: START-HERE.bat --custom-gguf \"{target}\" --no-start";
     }
     // The launcher identifies its server by the profile alias. PolyStrata answers to the names in the config's
     // "aliases" list, so the alias is added there (kept alongside any existing names; a .bak is kept, as PolyStrata does).

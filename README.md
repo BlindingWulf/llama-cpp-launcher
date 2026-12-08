@@ -1,93 +1,80 @@
-# llama.cpp Launcher 1.2.4
+# llama.cpp Launcher
 
-A Windows Forms launcher for local GGUF models, with a self-contained .NET application and independently replaceable llama.cpp engine. CPU, CUDA 13.3 and Vulkan x64 engines are bundled at b10549 (b2e5e9b28).
+Run local AI models on Windows without the command line. Pick a GGUF model, press **Start**, and any app that speaks the OpenAI API can use it.
 
-## Install and use
+**[⬇ Download the latest version (LlamaLauncher-Setup.exe)](../../releases/latest/download/LlamaLauncher-Setup.exe)** · [All releases](../../releases)
 
-Run `Setup.exe`. The installer provides an uninstall entry and Start Menu shortcut. Click Launch on the final installer page, then add a local GGUF, choose a context, and click Start. API clients connect to `http://127.0.0.1:8080/v1` by default. The Network page copies the URL, API key and model ID. A desktop shortcut can be created from About.
+![The Model page: pick a model and its engine, and see whether it fits in memory](docs/images/model-page.png)
 
-Requirements: Windows 10 22H2 or Windows 11 x64, sufficient memory for your model, and a vendor GPU driver for GPU acceleration. Windows includes .NET Framework 4.8 for the setup host. The application itself includes .NET 8.0.28. The installer embeds the signed Microsoft Visual C++ x64 runtime and requests elevation only if that machine prerequisite is missing or older than 14.44.35211. On Start with LAN enabled, a missing or outdated LocalSubnet firewall rule requests elevation. The Network page also provides an explicit repair button. Application files and profiles are per user.
+- Runs any GGUF model with the official [llama.cpp](https://github.com/ggml-org/llama.cpp) engine, built in for NVIDIA (CUDA), any graphics card (Vulkan) and CPU-only PCs
+- Shows whether a model fits in your graphics memory and RAM before you start it, and can pick safe settings for you (Auto Optimize)
+- Works on this PC right away; your phone or laptop can connect over your home network or, with Tailscale, from anywhere
+- Add more engines when you need them: Basalt for NVIDIA RTX 50-series cards, PolyStrata for large mixture-of-experts models, or your own llama.cpp build
+- An optional Ollama-compatible API for apps that only speak Ollama
+- Your models and settings stay on your PC
 
-Installation does not bundle or move GGUF models. Model files can remain anywhere you can read them. For split GGUFs, select `-00001-of-NNNNN.gguf`; every shard must be beside it. A matching vision projector can be selected under Advanced. Unknown model capabilities are not represented as verified support.
+## Install
 
-## Existing Qwen installation
+1. Download **LlamaLauncher-Setup.exe** with the link above.
+2. Run it. Windows SmartScreen may say it doesn't recognize the app, because the installer isn't code-signed yet: choose **More info** → **Run anyway**.
+3. Click **Launch** on the last page of the installer. You can also open it later from the Start menu.
 
-A fresh installation starts with no registered models, LAN disabled, automatic update checks disabled, and a newly generated API key. It does not automatically import legacy Qwen settings. Importing an existing Qwen configuration is an explicit action from About / Updates; command-line users can opt in with `--import-legacy`. Only an explicit import can retain that configuration's API key, port, LAN setting, model paths, and presets. An upgrade preserves this device's existing launcher settings.
+The installer is per user and includes everything it needs: the app, the .NET runtime and the llama.cpp engines. You don't need Python, a compiler or a separate llama.cpp download. If the Microsoft Visual C++ runtime is missing or too old, the installer adds it (this is the only step that asks for administrator permission). Uninstall from **Settings → Apps** like any other app.
 
-The imported current profile produces the original server arguments. Once a server is ready, Start verifies its model ID and effective context through the local API before calling the existing `Sync-QwenCodeSettings` function. The explicit Sync button requires the selected live server and no pending restart. The Network page copies verified live connection details. Synchronization is only available when the original compatibility script and Qwen settings path are configured; installation and import alone do not invoke it. No Qwen reinstallation is required.
+**Requirements:** Windows 10 22H2 or Windows 11 (64-bit), enough RAM for your model, and an up-to-date graphics driver if you want GPU acceleration.
 
-The installer does not install local routing scripts, change Qwen Code files, configure a firewall rule, or start a model. Those integration and network actions require configuration in the app. Do not run two servers on the same port: the launcher refuses occupied ports and never stops a server it did not start.
+## First launch: choose your engine
 
-## Configuration and process ownership
+On first launch the app asks which engine should run your models and recommends one for your PC:
 
-Settings are in `%LOCALAPPDATA%\LlamaLauncher\settings.json`, with atomic replacement and a previous valid backup. Launcher/theme/network/model-directory preferences are global; inference options and memory-safety policy are stored per model. API keys are private local settings, not included in diagnostics or source archives. An invalid configuration recovers from backup. A failed startup offers a conservative CPU launch without overwriting the profile.
+| Engine | Use it for |
+| --- | --- |
+| **llama.cpp · NVIDIA (CUDA)** | NVIDIA GeForce and RTX cards. The fastest choice for NVIDIA. |
+| **llama.cpp · Any graphics card (Vulkan)** | AMD, Intel and NVIDIA cards. |
+| **llama.cpp · Processor only (CPU)** | PCs without a usable graphics card. Slowest, but it works everywhere. |
+| **Basalt** | **NVIDIA RTX 50-series (Blackwell) cards only**, such as the RTX 5070, 5080 and 5090. Runs Qwen3.8 Flash-Next and Qwen4 from a converted `.basalt` pack. [Installed separately](https://github.com/jesdga95/basalt). |
+| **PolyStrata** | Experimental engine for large mixture-of-experts models such as Qwen3.8 Flash-Next. [Installed separately](https://github.com/VecSzn/PolyStrata). |
+| **Custom engine** | Your own llama.cpp build: any folder that contains `llama-server.exe`. |
 
-Memory safety is launcher admission policy only; it never emits a llama.cpp argument or changes context, cache precision, or offload automatically. New profiles default to Balanced. Profiles saved before 1.1.0 migrate to Off because earlier versions displayed estimates without enforcing them, preserving their launch behavior. Relaxed and Balanced ask before a likely over-budget launch, Strict blocks it, and Off attempts the exact selected configuration while keeping the fit estimate informational. Deliberately choosing a non-Balanced policy shows a small temporary notice beside the setting instead of a modal dialog. Custom stores explicit VRAM and available-system-RAM reserves plus Warn, Confirm, or Block behavior. Runtime allocation can still fail, spill where supported, or become very slow.
+The three llama.cpp options are built in, so there's nothing else to install. You can change your choice, add engines or add a custom engine at any time on the **Engines** page (**Add engine…**), and each model can use a different engine.
 
-The process manager launches without a terminal, captures bounded stdout/stderr, verifies the model ID and context through the local API, and places the server in a kill-on-close Windows job. A running server is labeled **Live** in the launcher, which explains that closing the window keeps the model loaded. On reopen, the launcher verifies the port owner's process identity and reconnects to that same server with a **Live · reconnected** status and Stop and Restart available; it never starts a duplicate or reloads the model. The first reopen after an upgrade can recover the previous release's server by verifying its bundled executable and exact model, alias, and port arguments. An abrupt launcher termination still ends a server in its launch job. Stop ends the connected server after attempting normal close. A server that fails identity checks remains external and cannot be stopped by the launcher. Finish active requests before pressing Stop.
+## Run a model
 
-MTP is supported when GGUF nextn/MTP metadata and tensors identify it, or through an imported tested preset. Missing evidence stays Unknown; explicit zero layers is Unavailable. A separately labeled experimental override exists. Auto never guesses from filenames. N-gram can operate separately or in a combined speculative pipeline with MTP on a compatible runtime. Every selected mode is checked against engine help.
+1. On the **Model** page, click **Add model…** and pick a `.gguf` file, or drag one onto the window. The file stays where it is. Need a model? Browse [GGUF models on Hugging Face](https://huggingface.co/models?library=gguf&sort=trending).
+2. Check **Memory fit**. The bars show how much graphics memory (VRAM) and RAM the model needs against what's free. If it won't fit, lower the context or use **Auto Optimize**.
+3. Click **Start**. The status at the top changes to **Running**.
 
-Learned PLE n-gram tables are part of the model weights and are separate from the Advanced speculative N-gram control. Runtime checks now require exact flags and advertised mode names, and reject removed options. Learned-table counts include every GGUF shard; memory and table placement remain approximate until the model runs. Future learned-table variants retain their settings during Auto Optimize instead of inheriting the measured Flash-Next preset or its automatically selected MTP head. See [Qwen 4 readiness and release-day validation](docs/qwen4-readiness-2026-10-04.md) for the supported preparation work and remaining model/runtime dependencies.
+Closing the window keeps the model loaded, and reopening the launcher reconnects to it. **Stop** unloads it.
 
-Memory estimates reserve compute space and OS headroom, use model tensor dimensions for KV cache, and adjust for GPU offload. Hybrid/recurrent model estimates and non-NVIDIA available VRAM are approximate. They are planning guidance, not a guarantee. Auto Optimize chooses a conservative context; existing optimized presets remain available separately. For multi-GPU systems this release uses a single GPU; backend override is global.
+## Connect your apps
 
-## Ollama API
+Open the **Network** page for the addresses and the API key.
 
-For apps that only accept Ollama, the footer **Ollama API** switch (also on the Network page) runs `ollama/ollama_shim.py`, a standard-library Python server on Ollama's port, `http://127.0.0.1:11434`. It translates Ollama's API (chat, generate, tags, show, tools, images, thinking, JSON formats, and Ollama's `/v1`) to the loaded server's OpenAI API, whether that's llama.cpp or PolyStrata. The server's own port, API and key are unchanged. It reads the port and key from `settings.json`, so model, port and key changes need no restart. Any requested model name goes to the loaded model, so a request never switches models. It needs Python 3.9 or later (`pythonw.exe` on PATH, or PolyStrata's venv).
+- **This PC (localhost):** works out of the box. Apps connect to `http://127.0.0.1:8080/v1` with the API key shown on the Network page.
+- **Your local network (LAN):** off by default. Other devices on your Wi-Fi or LAN *can't* connect until you turn on **Allow devices on my local network to connect** and then Save and Restart the model. Windows asks once for permission to add a firewall rule that only allows your local subnet.
+- **From anywhere, with Tailscale:** [Tailscale](https://tailscale.com/download/windows) is a free app that links your own devices into a private, encrypted network. Install it on this PC and on your phone or laptop, then choose **Share model API** to use your model while you're away from this computer. Nothing is opened to the public internet, and the API key is still required. If Tailscale isn't installed, the Network page offers a download button, which goes away once Tailscale is installed.
+- **Ollama-compatible API:** for apps that only speak Ollama's API, turn on the Ollama API switch (port 11434).
 
-While it's on, it keeps running when the window is closed and starts at sign-in through an HKCU Run entry. Turning it off stops it and removes that entry. **Share it on my Tailscale network** adds `tailscale serve` TCP forwarding of port 11434 on the tailnet addresses only. tailscaled does the forwarding, so no firewall rule is involved, and turning the API off removes it. Like Ollama, it requires no key unless **Require an API key** is on. Then clients send `Authorization: Bearer <key>`, `X-API-Key`, or Basic auth with the key as the password. `GET /` stays open for detection, and key changes apply on the next request. `/v1` passes through only Ollama's own endpoints (chat/completions, completions, embeddings, models), so the server's load, unload, VRAM and status controls stay behind its key. The log is `logs/ollama-shim.log` in the data folder. It records only start, stop and errors, and never message text. **Debug log** (off by default) adds one line of request details per request: endpoint, model, counts and timing.
+![The Network page: this PC, local network and Tailscale](docs/images/network-page.png)
 
-PolyStrata's vision encoder keeps the encoded pictures of requests in `strata-vision-*` folders (in the temp folder) and never removes them. The launcher removes the folders of ended servers after Stop and when it opens. It keeps the folder of a live server, and never touches a folder that a process is still using.
+## Updating the engine
 
-## Basalt for Flash-Next
+Click **Check for updates** in the header. The launcher checks the official llama.cpp Windows builds on GitHub and only downloads when you click **Download and install update…**. Downloads are SHA-256 checked and tested before they become active, and **Roll back engine** restores the previous build. Your models and settings are never changed by an engine update.
 
-Basalt is an additional local engine for Qwen3.8 Flash-Next on NVIDIA Blackwell GPUs. Install a Windows release from [Basalt](https://github.com/jesdga95/basalt), including its Python environment and CUDA 13 libraries, then choose its folder and a converted `.basalt` model pack on the Advanced page. The pack is saved per model. Choose Basalt in the Engine selector after selecting the original GGUF profile. The launcher keeps the GGUF profile as the model identity and serves the pack through the same authenticated local API and model alias. PolyStrata remains separately selectable.
+## Privacy
 
-The launcher requires a version 2 pack with the image projector and MTP sections. Basalt's [conversion guide](https://github.com/jesdga95/basalt/blob/main/docs/model-file.md) describes converting a GGUF with `--mmproj` and `--mtp-source`. Some quantizations require `--compat-bf16`. Converting a model makes another large file; keep enough free disk space. A converted pack can perform differently from an official tuned pack. The launcher starts dynamic vision and an eight-token MTP verification window, and passes the chosen context, KV cache precision and PolyStrata / Basalt slot count. Basalt manages its own expert placement and memory; llama.cpp-specific controls do not tune Basalt. It listens on loopback; the launcher's Tailscale forwarding can share that local API. Basalt's Windows release and quality should be validated on the target machine.
+Settings are stored in `%LOCALAPPDATA%\LlamaLauncher`. API keys stay on your PC, and diagnostic reports leave out keys, paths, model names and conversations. Engine update checks only contact GitHub when you ask, unless you turn on automatic checks. See [technical details](docs/DETAILS.md) for how memory checks, process ownership and the engines work.
 
-## Engine updates
+## Build from source
 
-The Updates button checks the official llama.cpp GitHub releases for the newest complete Windows x64 `b` build, including the matching CPU, CUDA 13, CUDA runtime, and Vulkan assets. The result is informational: the user must separately choose Download and install. The app verifies every downloaded asset against GitHub's SHA-256 digest, builds a private bundle, verifies its manifest, and probes CPU, CUDA, and Vulkan before switching the bundled engine. Model files and saved profiles are not changed. The previous engine remains available for rollback; start a model after staging an update to confirm inference. The Qwen3.8-Flash-Next TurboQuant runtime is a separate experimental build and is not overwritten by the upstream update.
-
-Automatic checking when opening About / Updates is optional and off by default. Pressing Updates in the header always checks immediately. Engine updates are rolling upstream builds and may include prereleases; the exact build and download size are shown before installation. A server must be stopped before installing or rolling back an engine.
-
-An offline engine bundle is a folder containing `manifest.json` (mapping relative file paths to SHA-256 digests), and `cpu/`, `cuda/`, `vulkan/` runtime folders. The bundled runtime directory is an example. Use bundles from a trusted source: the manifest verifies integrity, not publisher identity. Install Engine Bundle copies verified files to a unique private directory and probes the selected runtime plus CPU fallback before atomically changing the active pointer. The previous runtime is retained. Start a model to confirm inference, and use Roll Back Engine if it fails. A failed staging operation never changes the active engine. Staged directories are retained for investigation; disk usage can grow across updates.
-
-## Reproduce the build
-
-Build prerequisites: Windows x64 and PowerShell 7 for the build script, internet for dependency downloads, and roughly 5 GB free build space. End users do not need PowerShell, Python, a compiler, or a manual llama.cpp installation.
+You need Windows x64, PowerShell 7, an internet connection and about 5 GB of free space.
 
 ```powershell
 pwsh -File build.ps1
 ```
 
-The script downloads a local .NET SDK 8.0.425, WiX 5.0.2 build tools, and pinned official engine/VC runtime assets. Downloaded engine and SDK/runtime dependencies are checked against `dependencies.lock.json`. NuGet dependencies use `src/packages.lock.json`. It publishes the self-contained application, runs isolated self-tests, creates the MSI and WiX installer bundle, and embeds the bundle in a small SHA-256-verifying Setup.exe host. The host extracts only to a new restricted temporary directory and launches the securely named WiX bundle; it does not rename Burn to Setup.exe, which WiX rejects because of Windows compatibility shims.
+The script downloads a pinned .NET SDK, WiX and the official engine files (all checked against `dependencies.lock.json`), runs the self-tests, and writes `dist/Setup.exe`, `dist/source.zip` and `dist/build-report.txt`.
 
-Outputs: `dist/Setup.exe`, `dist/source.zip`, `dist/build-report.txt`. The report records actual sizes and SHA-256 values. The build is source-reproducible; generated MSI identifiers/timestamps and executable resources mean rebuilding is not guaranteed to produce identical bytes. No application code-signing identity or certificate is included.
+## License
 
-To run optional regression tests against the existing Qwen installation:
-
-```powershell
-pwsh -File tests/baseline.ps1
-& .\publish\LlamaLauncher.exe --self-test "$PWD\.private" --legacy --inference --render | Out-Null
-```
-
-The baseline test reads the private configuration, launches the existing server directly, tests the API, and stops only that test process. It does not run Qwen synchronization. Do not run this while another server uses the configured port. `--generic` additionally runs a local `smollm2-test.gguf` from the test output directory. Models and private regression outputs are excluded from the source archive. UI renders simulate scale factors; they do not change global Windows display settings.
-
-## Source components
-
-- `Configuration.cs`: profile storage, migration, backups.
-- `GgufInspector.cs`: bounded streaming GGUF header/tensor inspection.
-- `Hardware.cs`: WMI CPU, DXGI GPU, NVIDIA memory query, RAM, memory estimator.
-- `Arguments.cs`: centralized argument contract and validated custom sampling extension.
-- `RuntimeManager.cs`: health checks, process/job ownership, logs and redacted diagnostics.
-- `EngineManager.cs`: backend probes, staged engine updates and rollback.
-- `Integration.cs`: LocalSubnet firewall, optional existing Qwen adapter, shortcuts.
-- `MainForm.cs`: responsive Windows Forms interface and themes.
-- `SelfTests.cs`: service, migration, inference and rendering acceptance checks.
-- `installer/`: WiX MSI/bundle definitions and the Setup host.
-
-Full licensing details are installed under `licenses/`. See `docs/ACCEPTANCE.md` for results and limitations.
-
-The Network page also has **Share / repair model API** for the main server port, independent of the Ollama interface. It forwards the authenticated localhost API through Tailscale Serve for either llama.cpp or PolyStrata, persists while the launcher is closed, and repairs the route on opening the launcher and after starting a model. The server API key is required. Use `http://<Tailscale IP>:<server port>/v1`. Changing ports moves the managed route on the next model start; **Stop sharing model API** removes the last managed route. Existing unrelated Tailscale services are preserved.
+MIT, see [LICENSE](LICENSE). Bundled components keep their own licenses; see [licenses](licenses). This project is not affiliated with the llama.cpp project, NVIDIA, Basalt, PolyStrata, Tailscale or Ollama.

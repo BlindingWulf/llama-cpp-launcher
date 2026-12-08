@@ -129,35 +129,60 @@ class Upstream:
             conn.close()
 
     def models(self) -> list[dict]:
-        """The loaded models, cached for a few seconds: [{"id", "n_ctx", "size", "params", "vision"}]."""
+        """Models served by the current engine, including a model starting or parked."""
         if time.monotonic() - self._models_at < 5:
             return self._models
         out, props = [], None
-        for m in self.get_json("/v1/models").get("data") or []:
+        entries = self.get_json("/v1/models").get("data") or []
+        for m in entries:
             status = m.get("status")
-            if isinstance(status, dict) and status.get("value") not in (None, "loaded"):
-                continue                            # a router's other models: asking for them would load them
+            state = status.get("value") if isinstance(status, dict) else None
+            if state not in (None, "loaded", "unloaded", "loading"):
+                continue
             meta = m.get("meta") or {}
             mods = (m.get("architecture") or {}).get("input_modalities")
             n_ctx = meta.get("n_ctx")
-            if mods is None or not n_ctx:           # llama-server says these in /props
+            if state == "loading":
+                # The launcher's Basalt instance serves one model and accepts queued requests
+                # while it loads. Basalt's /props can block on that load; /health returns immediately.
+                if len(entries) != 1:
+                    continue
+                health = self.get_json("/health")
+                if health.get("service") != "basalt" or health.get("model") != m["id"]:
+                    continue
+                if mods is None:
+                    mods = ["image"] if health.get("images") is True else []
+                n_ctx = n_ctx or health.get("max_context")
+            elif state == "unloaded":
+                # Basalt and PolyStrata still serve their current model after freeing VRAM. Only accept
+                # that model (and its aliases), since other router entries would switch models.
+                props = self.get_json("/props") if props is None else props
+                if (props.get("model_alias") != (m.get("alias_of") or m["id"])
+                        or props.get("is_sleeping") is not True or props.get("models_autoload") is not True):
+                    continue
+            if state != "loading" and (mods is None or not n_ctx):   # llama-server says these in /props
                 props = self.get_json("/props") if props is None else props
                 if mods is None:
                     mods = ["image"] if (props.get("modalities") or {}).get("vision") else []
                 n_ctx = n_ctx or (props.get("default_generation_settings") or {}).get("n_ctx") or meta.get("n_ctx_train")
             out.append({"id": m["id"], "n_ctx": n_ctx or 0, "size": meta.get("size") or 0,
-                        "params": meta.get("n_params") or 0, "vision": "image" in mods})
+                        "params": meta.get("n_params") or 0, "vision": "image" in mods,
+                        "loaded": state in (None, "loaded")})
         self._models, self._models_at = out, time.monotonic()
         return out
 
-    def resolve(self, name) -> dict:
-        """The loaded model a request runs on: the one it names (with or without ":latest"), else the first."""
+    def resolve(self, name, *, require_model=False) -> dict | None:
+        """Resolve a model name (with or without ":latest"), routing unknown names to the first model."""
         models = self.models()
         bare = name.removesuffix(":latest") if isinstance(name, str) else ""
         for m in models:
             if bare == m["id"] or name == m["id"]:
                 return m
-        return models[0] if models else {"id": bare, "n_ctx": 0, "size": 0, "params": 0, "vision": False}
+        if models:
+            return models[0]
+        if require_model:
+            return None
+        return {"id": bare, "n_ctx": 0, "size": 0, "params": 0, "vision": False}
 
 
 UP = Upstream()
@@ -493,11 +518,11 @@ class Handler(BaseHTTPRequestHandler):
 
     def ps(self, req):
         self.reply(200, {"models": [{**listing(m), "expires_at": "2099-12-31T23:59:59Z", "size_vram": m["size"],
-                                     "context_length": m["n_ctx"]} for m in UP.models()]})
+                                     "context_length": m["n_ctx"]} for m in UP.models() if m["loaded"]]})
 
     def show(self, req):
-        m = UP.resolve(req.get("model") or req.get("name"))
-        if not m["id"]:
+        m = UP.resolve(req.get("model") or req.get("name"), require_model=True)
+        if m is None:
             return self.reply(404, {"error": "no model is loaded in LlamaLauncher"})
         fam = details(m)["family"]
         info = {"general.architecture": fam, "general.basename": m["id"], "general.parameter_count": m["params"]}

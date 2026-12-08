@@ -24,6 +24,11 @@ public sealed class Hardware
         public uint Length = (uint)Marshal.SizeOf<Memory>(); public uint Load; public ulong Total, Available, PageTotal, PageAvailable, VirtualTotal, VirtualAvailable, Extended;
     }
     [DllImport("kernel32.dll")] static extern bool GlobalMemoryStatusEx([In, Out] Memory status);
+    public static double TotalRamGiB()
+    {
+        var mem = new Memory();
+        return GlobalMemoryStatusEx(mem) ? mem.Total / 1073741824d : 0;
+    }
     public static Hardware Detect()
     {
         var h = new Hardware();

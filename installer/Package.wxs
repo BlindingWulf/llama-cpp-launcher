@@ -1,5 +1,5 @@
 <Wix xmlns="http://wixtoolset.org/schemas/v4/wxs">
-  <Package Name="llama.cpp Launcher" Manufacturer="llama.cpp Launcher" Version="1.2.4" UpgradeCode="8B14CCFA-1BFD-4E04-BD1D-AC42E1B6E15D" Scope="perUser" Compressed="yes">
+  <Package Name="llama.cpp Launcher" Manufacturer="llama.cpp Launcher" Version="$(var.Version)" UpgradeCode="8B14CCFA-1BFD-4E04-BD1D-AC42E1B6E15D" Scope="perUser" Compressed="yes">
     <MajorUpgrade AllowSameVersionUpgrades="yes" DowngradeErrorMessage="A newer version of llama.cpp Launcher is already installed." />
     <MediaTemplate EmbedCab="yes" CompressionLevel="high" />
     <Property Id="ARPCOMMENTS" Value="Local GGUF model launcher with bundled recovery engines and an experimental Flash-Next/TurboQuant CUDA runtime." />

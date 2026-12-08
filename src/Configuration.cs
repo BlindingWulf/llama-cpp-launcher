@@ -101,6 +101,10 @@ public sealed class Settings
     public bool PolyStrataEnabled { get; set; }
     public string PolyStrataRoot { get; set; } = "";
     public string BasaltRoot { get; set; } = "";
+    // User-added llama.cpp builds (a folder with llama-server.exe); profiles select one as "Custom: <name>".
+    public List<CustomEngine> CustomEngines { get; set; } = new();
+    // Engine for models added in the future: Bundled or a custom engine ID.
+    public string DefaultRuntime { get; set; } = "Bundled";
     // Ollama-compatible API on its own port (Ollama.cs); off by default.
     public bool OllamaEnabled { get; set; }
     public bool OllamaTailscale { get; set; }
@@ -115,6 +119,19 @@ public sealed class Settings
     public string QwenSyncSignature { get; set; } = "";
     public List<Profile> Models { get; set; } = new();
     public static string NewKey() => Convert.ToHexString(RandomNumberGenerator.GetBytes(32)).ToLowerInvariant();
+}
+public sealed class CustomEngine
+{
+    public const string Prefix = "Custom: ";
+    public string Name { get; set; } = "";
+    public string Folder { get; set; } = "";
+    public static string IdFor(string name) => Prefix + name;
+    public static bool IsCustom(string? id) => id != null && id.StartsWith(Prefix, StringComparison.Ordinal);
+    public static string NameOf(string id) => IsCustom(id) ? id[Prefix.Length..] : id;
+    // A custom build keeps llama-server.exe in its folder, or in cpu/cuda/vulkan subfolders like the bundled engine.
+    public static bool HasServer(string? folder) => !string.IsNullOrWhiteSpace(folder)
+        && (File.Exists(System.IO.Path.Combine(folder, "llama-server.exe"))
+            || new[] { "cuda", "vulkan", "cpu" }.Any(b => File.Exists(System.IO.Path.Combine(folder, b, "llama-server.exe"))));
 }
 public sealed class StartupRecoveryState
 {
@@ -174,7 +191,7 @@ public sealed class ConfigStore
         }
         else if (import)
         {
-            string legacy = legacyPath ?? @"C:\AI\Models\Qwen3.8-Local.json";
+            string legacy = legacyPath ?? @"C:\Models\Qwen3.8-Local.json";
             if (File.Exists(legacy))
             {
                 // Discovery is a convenience for an older local Qwen installation,
@@ -232,7 +249,8 @@ public sealed class ConfigStore
                 profile.Ngram = "Off";
             if (profile.RuntimeId == PolyStrata.LegacyRuntime)
                 profile.RuntimeId = PolyStrata.Runtime;
-            if (!new[] { "Bundled", "TurboQuant / Flash-Next (Experimental)", PolyStrata.Runtime, Basalt.Runtime }.Contains(profile.RuntimeId))
+            bool knownCustom = CustomEngine.IsCustom(profile.RuntimeId) && (v.CustomEngines ?? new()).Any(e => CustomEngine.IdFor(e.Name) == profile.RuntimeId);
+            if (!knownCustom && !new[] { "Bundled", "TurboQuant / Flash-Next (Experimental)", PolyStrata.Runtime, Basalt.Runtime }.Contains(profile.RuntimeId))
                 profile.RuntimeId = "Bundled";
             if (!new[] { "Quality-first", "Balanced", "Memory saver", "Custom" }.Contains(profile.TurboQuantPreset))
                 profile.TurboQuantPreset = "Quality-first";
@@ -242,6 +260,10 @@ public sealed class ConfigStore
                 profile.TurboQuantV = "Turbo4";
             MemoryPolicies.Normalize(profile);
         }
+        v.CustomEngines = (v.CustomEngines ?? new()).Where(e => e != null && !string.IsNullOrWhiteSpace(e.Name))
+            .GroupBy(e => e.Name, StringComparer.Ordinal).Select(g => g.First()).ToList();
+        if (!(v.DefaultRuntime == "Bundled" || CustomEngine.IsCustom(v.DefaultRuntime) && v.CustomEngines.Any(e => CustomEngine.IdFor(e.Name) == v.DefaultRuntime)))
+            v.DefaultRuntime = "Bundled";
         v.SchemaVersion = 2;
         return v;
     }

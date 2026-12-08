@@ -143,11 +143,24 @@ public static class GgufInspector
                 throw new InvalidDataException("Unknown GGUF value type " + type);
         }
     }
+    const uint BasaltMagic = 0x41534142; // "BASA", the start of a .basalt pack's "BASALTMF" signature
+    static long Num(ModelInfo info, string key, long fallback = 0)
+    {
+        try
+        {
+            return Convert.ToInt64(info.Metadata.GetValueOrDefault(key, fallback));
+        }
+        catch { return fallback; }
+    }
+    static string Text(ModelInfo info, string key, string fallback = "Unknown") => info.Metadata.GetValueOrDefault(key, fallback)?.ToString() ?? fallback;
     public static ModelInfo Inspect(string path)
     {
         using var stream = File.Open(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite);
         using var r = new BinaryReader(stream);
-        if (r.ReadUInt32() != 0x46554747)
+        uint magic = r.ReadUInt32();
+        if (magic == BasaltMagic)
+            return InspectBasaltPack(path, stream, r);
+        if (magic != 0x46554747)
             throw new InvalidDataException("Not a GGUF model");
         var info = new ModelInfo { Bytes = stream.Length, Version = r.ReadUInt32() };
         if (info.Version is not 2 and not 3)
@@ -161,54 +174,9 @@ public static class GgufInspector
             uint type = r.ReadUInt32();
             info.Metadata[key] = Value(r, type, true);
         }
-        long Num(string key, long fallback = 0)
-        {
-            try
-            {
-                return Convert.ToInt64(info.Metadata.GetValueOrDefault(key, fallback));
-            }
-            catch { return fallback; }
-        }
-        string Text(string key, string fallback = "Unknown") => info.Metadata.GetValueOrDefault(key, fallback)?.ToString() ?? fallback;
-        info.Architecture = Text("general.architecture");
-        info.Name = Text("general.name", System.IO.Path.GetFileNameWithoutExtension(path));
+        long Num(string key, long fallback = 0) => GgufInspector.Num(info, key, fallback);
+        Describe(info, path);
         string a = info.Architecture;
-        info.NativeContext = Num(a + ".context_length");
-        info.Layers = (int)Num(a + ".block_count");
-        info.KvHeads = (int)Num(a + ".attention.head_count_kv");
-        var heads = Num(a + ".attention.head_count", 1);
-        var embed = Num(a + ".embedding_length");
-        info.KeyLength = (int)Num(a + ".attention.key_length", heads > 0 ? embed / heads : 0);
-        info.ValueLength = (int)Num(a + ".attention.value_length", info.KeyLength);
-        info.FullAttentionInterval = (int)Num(a + ".full_attention_interval");
-        info.Tokenizer = Text("tokenizer.ggml.model");
-        var template = Text("tokenizer.chat_template", "");
-        info.HasTemplate = template.Length > 0;
-        info.Reasoning = template.Contains("enable_thinking") || template.Contains("reasoning_effort") || template.Contains("<think>");
-        if (info.Metadata.Keys.Any(k => k.StartsWith("clip.")))
-            info.Vision = "Vision projector metadata detected";
-        int fileType = (int)Num("general.file_type", -1);
-        info.Quantization = fileType switch
-        {
-            0 => "F32",
-            1 => "F16",
-            2 => "Q4_0",
-            3 => "Q4_1",
-            7 => "Q8_0",
-            8 => "Q5_0",
-            9 => "Q5_1",
-            10 => "Q2_K",
-            11 => "Q3_K_S",
-            12 => "Q3_K_M",
-            13 => "Q3_K_L",
-            14 => "Q4_K_S",
-            15 => "Q4_K_M",
-            16 => "Q5_K_S",
-            17 => "Q5_K_M",
-            18 => "Q6_K",
-            30 => "BF16",
-            _ => $"GGUF type {fileType} (mixed/other)"
-        };
         bool mtpTensor = false;
         ulong perLayerEmbeddingParameters = 0;
         ulong totalTensorDescriptors = 0;
@@ -234,7 +202,7 @@ public static class GgufInspector
                 ulong offset = reader.ReadUInt64();
                 if (offset > (ulong)reader.BaseStream.Length)
                     throw new InvalidDataException("Invalid tensor offset");
-                if (name.Contains(".nextn.") || name.StartsWith("mtp.") || name.Contains(".mtp.") || name.Contains("nextn_predict"))
+                if (IsMtpTensor(name))
                     mtpTensor = true;
             }
             totalTensorDescriptors += count;
@@ -287,6 +255,85 @@ public static class GgufInspector
             if (declaredTensorCount >= 0 && totalTensorDescriptors != (ulong)declaredTensorCount)
                 throw new InvalidDataException($"Split GGUF declares {declaredTensorCount} tensors but contains {totalTensorDescriptors} descriptors.");
         }
+        Finish(info, mtpTensor, perLayerEmbeddingParameters, "GGUF");
+        return info;
+    }
+    static bool IsMtpTensor(string name) => name.Contains(".nextn.") || name.StartsWith("mtp.") || name.Contains(".mtp.") || name.Contains("nextn_predict");
+    // A Basalt profile can name its .basalt pack as the model file, so the source GGUF can be deleted after
+    // conversion. The pack's "meta" section keeps the source's GGUF metadata (gguf_kv) and tensor table, which
+    // give the same details the GGUF header would. The pack's own MTP sections count as MTP evidence.
+    static ModelInfo InspectBasaltPack(string path, FileStream stream, BinaryReader r)
+    {
+        stream.Position = 0;
+        if (Encoding.ASCII.GetString(r.ReadBytes(8)) != "BASALTMF" || r.ReadUInt32() != 2)
+            throw new InvalidDataException("Not a GGUF model or a Basalt v2 pack");
+        uint count = r.ReadUInt32();
+        ulong total = r.ReadUInt64();
+        if (count > 511 || total != (ulong)stream.Length)
+            throw new InvalidDataException("The Basalt pack is incomplete or has an invalid header.");
+        stream.Position = 64;
+        var sections = new Dictionary<string, (ulong Offset, ulong Size)>(StringComparer.Ordinal);
+        for (uint i = 0; i < count; i++)
+        {
+            string name = Encoding.ASCII.GetString(r.ReadBytes(64)).TrimEnd('\0');
+            ulong offset = r.ReadUInt64(), size = r.ReadUInt64();
+            stream.Position += 48;
+            if (offset > total || size > total - offset)
+                throw new InvalidDataException("The Basalt pack has an invalid section.");
+            sections[name] = (offset, size);
+        }
+        if (!sections.TryGetValue("meta", out var meta) || meta.Size > 256UL * 1024 * 1024)
+            throw new InvalidDataException("The Basalt pack has no readable metadata section.");
+        stream.Position = (long)meta.Offset;
+        using var doc = System.Text.Json.JsonDocument.Parse(r.ReadBytes((int)meta.Size));
+        var root = doc.RootElement;
+        if (!root.TryGetProperty("gguf_kv", out var kv) || kv.ValueKind != System.Text.Json.JsonValueKind.Object)
+            throw new InvalidDataException("The Basalt pack's metadata has no GGUF keys.");
+        var info = new ModelInfo { Bytes = stream.Length, Version = 3 };
+        foreach (var item in kv.EnumerateObject())
+        {
+            // The pack is one file: the source's split keys no longer describe it.
+            if (item.Name.StartsWith("split.", StringComparison.Ordinal))
+                continue;
+            info.Metadata[item.Name] = item.Value.ValueKind switch
+            {
+                System.Text.Json.JsonValueKind.String => item.Value.GetString() ?? "",
+                System.Text.Json.JsonValueKind.True => true,
+                System.Text.Json.JsonValueKind.False => false,
+                System.Text.Json.JsonValueKind.Number => item.Value.TryGetInt64(out long n) ? n : item.Value.GetDouble(),
+                System.Text.Json.JsonValueKind.Array => $"Array ({item.Value.GetArrayLength()} entries)",
+                _ => item.Value.ToString()
+            };
+        }
+        Describe(info, path);
+        ulong pleParameters = 0;
+        bool mtpTensor = sections.ContainsKey("mtp/dense") && sections.ContainsKey("mtp/experts");
+        if (root.TryGetProperty("tensors", out var tensors) && tensors.ValueKind == System.Text.Json.JsonValueKind.Object)
+            foreach (var t in tensors.EnumerateObject())
+            {
+                ulong p = 1;
+                if (t.Value.TryGetProperty("shape", out var shape) && shape.ValueKind == System.Text.Json.JsonValueKind.Array)
+                    foreach (var d in shape.EnumerateArray())
+                        p = checked(p * d.GetUInt64());
+                info.Parameters = checked(info.Parameters + p);
+                if (t.Name == "per_layer_token_embd.weight")
+                    pleParameters = checked(pleParameters + p);
+                mtpTensor |= IsMtpTensor(t.Name);
+            }
+        info.HasPle |= info.Metadata.Keys.Any(k => k.StartsWith(info.Architecture + ".ple.", StringComparison.OrdinalIgnoreCase));
+        if (root.TryGetProperty("checkpoint", out var cp) && cp.TryGetProperty("experts", out var ex) && ex.TryGetProperty("format", out var fmt))
+            info.Quantization = (fmt.GetString() ?? "").ToUpperInvariant();
+        info.Quantization += " (Basalt pack)";
+        // Packs converted from a checkpoint keep no chat template. Every qwen4exp model (Qwen4, Qwen3.8 Flash-Next) reasons.
+        if (!info.HasTemplate && info.Architecture.Equals("qwen4exp", StringComparison.OrdinalIgnoreCase))
+            info.Reasoning = true;
+        Finish(info, mtpTensor, pleParameters, "Basalt pack");
+        return info;
+    }
+    static void Finish(ModelInfo info, bool mtpTensor, ulong perLayerEmbeddingParameters, string source)
+    {
+        string a = info.Architecture;
+        long Num(string key, long fallback = 0) => GgufInspector.Num(info, key, fallback);
         // Per-layer embeddings also occur in other families; only PLE metadata
         // or the established qwen4exp layout identifies them as learned n-grams.
         info.HasPle |= a.Equals("qwen4exp", StringComparison.OrdinalIgnoreCase) && perLayerEmbeddingParameters > 0;
@@ -295,18 +342,63 @@ public static class GgufInspector
         if (Num(a + ".nextn_predict_layers") > 0 && mtpTensor)
         {
             info.Mtp = "Supported";
-            info.MtpEvidence = "GGUF declares next-token prediction layers and contains matching MTP tensors.";
+            info.MtpEvidence = source + " declares next-token prediction layers and contains matching MTP tensors.";
         }
         else if (mtpTensor)
         {
             info.Mtp = "Supported";
-            info.MtpEvidence = "MTP/nextn tensors found in the complete GGUF shard group; runtime architecture support is still required.";
+            info.MtpEvidence = source == "GGUF"
+                ? "MTP/nextn tensors found in the complete GGUF shard group; runtime architecture support is still required."
+                : "The Basalt pack contains its MTP drafter sections.";
         }
         else if (info.Metadata.ContainsKey(a + ".nextn_predict_layers") && Num(a + ".nextn_predict_layers") == 0)
         {
             info.Mtp = "Unavailable";
-            info.MtpEvidence = "GGUF explicitly declares zero next-token prediction layers.";
+            info.MtpEvidence = source + " explicitly declares zero next-token prediction layers.";
         }
-        return info;
+    }
+    static void Describe(ModelInfo info, string path)
+    {
+        long Num(string key, long fallback = 0) => GgufInspector.Num(info, key, fallback);
+        string Text(string key, string fallback = "Unknown") => GgufInspector.Text(info, key, fallback);
+        info.Architecture = Text("general.architecture");
+        info.Name = Text("general.name", System.IO.Path.GetFileNameWithoutExtension(path));
+        string a = info.Architecture;
+        info.NativeContext = Num(a + ".context_length");
+        info.Layers = (int)Num(a + ".block_count");
+        info.KvHeads = (int)Num(a + ".attention.head_count_kv");
+        var heads = Num(a + ".attention.head_count", 1);
+        var embed = Num(a + ".embedding_length");
+        info.KeyLength = (int)Num(a + ".attention.key_length", heads > 0 ? embed / heads : 0);
+        info.ValueLength = (int)Num(a + ".attention.value_length", info.KeyLength);
+        info.FullAttentionInterval = (int)Num(a + ".full_attention_interval");
+        info.Tokenizer = Text("tokenizer.ggml.model");
+        var template = Text("tokenizer.chat_template", "");
+        info.HasTemplate = template.Length > 0;
+        info.Reasoning = template.Contains("enable_thinking") || template.Contains("reasoning_effort") || template.Contains("<think>");
+        if (info.Metadata.Keys.Any(k => k.StartsWith("clip.")))
+            info.Vision = "Vision projector metadata detected";
+        int fileType = (int)Num("general.file_type", -1);
+        info.Quantization = fileType switch
+        {
+            0 => "F32",
+            1 => "F16",
+            2 => "Q4_0",
+            3 => "Q4_1",
+            7 => "Q8_0",
+            8 => "Q5_0",
+            9 => "Q5_1",
+            10 => "Q2_K",
+            11 => "Q3_K_S",
+            12 => "Q3_K_M",
+            13 => "Q3_K_L",
+            14 => "Q4_K_S",
+            15 => "Q4_K_M",
+            16 => "Q5_K_S",
+            17 => "Q5_K_M",
+            18 => "Q6_K",
+            30 => "BF16",
+            _ => $"GGUF type {fileType} (mixed/other)"
+        };
     }
 }
