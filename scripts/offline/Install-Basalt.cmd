@@ -1,6 +1,8 @@
 @echo off
 title Install Basalt without internet
 set "SELF=%~f0"
+rem PowerShell 7 passes on module folders that Windows PowerShell cannot use.
+set "PSModulePath="
 powershell -NoProfile -ExecutionPolicy Bypass -Command "$t=[IO.File]::ReadAllText($env:SELF); Invoke-Expression $t.Substring($t.IndexOf('#PS'+'START'))"
 set "RESULT=%ERRORLEVEL%"
 if not defined KIT_NO_PAUSE pause
