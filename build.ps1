@@ -89,13 +89,13 @@ $archive=Join-Path $PSScriptRoot 'dist\source.zip'
 if(Test-Path -LiteralPath $archive){Remove-Item -LiteralPath $archive}
 $zip=[IO.Compression.ZipFile]::Open($archive,[IO.Compression.ZipArchiveMode]::Create)
 try{
-    $files=@(Get-Item README.md,LICENSE,.gitignore,.editorconfig,build.ps1,dependencies.lock.json,docs\INSTALL.md)
+    $files=@(Get-Item README.md,LICENSE,.gitignore,.editorconfig,build.ps1,dependencies.lock.json,docs\INSTALL.md,docs\DETAILS.md)
     $sourceDirectories=@('src','installer','licenses','tests','assets','scripts','patches','ollama')|Where-Object {Test-Path -LiteralPath $_}
     $files+=@(Get-ChildItem $sourceDirectories -File -Recurse | Where-Object {$_.FullName -notmatch '\\(bin|obj)\\' -and $_.Extension -notin '.gguf','.pdb'})
     foreach($file in $files){$relative=[IO.Path]::GetRelativePath($PSScriptRoot,$file.FullName).Replace('\','/');[IO.Compression.ZipFileExtensions]::CreateEntryFromFile($zip,$file.FullName,$relative,[IO.Compression.CompressionLevel]::Optimal)|Out-Null}
 }finally{$zip.Dispose()}
 $installed=(Get-ChildItem $releaseStage -File -Recurse|Measure-Object Length -Sum).Sum
-$report=@("llama.cpp Launcher build report","Application version: $version","Recovery engine: b12973 / 59b716523; CPU, CUDA 13.5, Vulkan x64","Experimental engine: b10726 / 407f3237; Flash-Next, combined speculation, native TurboQuant, CUDA 13.3 sm_120a",".NET runtime: 8.0.28 (self-contained); SDK 8.0.425","Installer: WiX 5.0.2, SHA-256 verified .NET Framework setup host","Build: pwsh -File build.ps1","Installed payload bytes: $installed","Installed payload MiB: $([math]::Round($installed/1MB,2))")
+$report=@("llama.cpp Launcher build report","Application version: $version","Recovery engine: $($lock.engineBuild); CPU, CUDA 13.5, Vulkan x64","Experimental engine: b10726 / 407f3237; Flash-Next, combined speculation, native TurboQuant, CUDA 13.3 sm_120a",".NET 8 runtime, self-contained; SDK $($lock.sdkVersion)","Installer: WiX $($lock.wixVersion), SHA-256 verified .NET Framework setup host","Build: pwsh -File build.ps1","Installed payload bytes: $installed","Installed payload MiB: $([math]::Round($installed/1MB,2))")
 foreach($name in @('Setup.exe','source.zip')){if(Test-Path "dist\$name"){$item=Get-Item "dist\$name";$report+="$name bytes: $($item.Length)";$report+="$name SHA-256: $((Get-FileHash $item.FullName -Algorithm SHA256).Hash)"}}
 $report+='';$report+='Release packaging: fresh staging directory; allowlisted payload; no saved settings, keys, model profiles, logs or screenshots.'
 $report+='Fresh launch: LAN off, update checks off, no auto-import, newly generated API key.'

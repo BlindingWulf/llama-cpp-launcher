@@ -16,7 +16,7 @@ public sealed class MainForm : Form
     readonly ThemedNumericUpDown llamaParallel = new(), polyParallel = new(), context = new(), threads = new(), batch = new(), ubatch = new(), draft = new(), draftPMin = new(), temperature = new(), cpuMoeLayers = new(), workingSetLimit = new(), port = new(), customVramReserve = new(), customRamReserve = new();
     readonly CheckBox ramKv = new ToggleSwitch { Text = "Keep the context cache in system RAM" };
     readonly CheckBox thinking = new ToggleSwitch { Text = "Thinking" }, flash = new ToggleSwitch { Text = "Flash Attention" }, cpuMoe = new ToggleSwitch { Text = "Use hybrid MoE placement" }, moeCache = new ToggleSwitch { Text = "Dynamic GPU expert cache" }, draftSampling = new ToggleSwitch { Text = "Probabilistic draft verification" }, turboEnabled = new ToggleSwitch { Text = "Use TurboQuant for this model" }, showTurbo = new ToggleSwitch { Text = "Show TurboQuant controls on the Model page" }, lan = new ToggleSwitch { Text = "Allow devices on my local network to connect" }, autoCheck = new ToggleSwitch { Text = "Check for engine updates when I open this page" };
-    readonly TextBox custom = new(), projector = new(), template = new(), draftModel = new(), key = new() { UseSystemPasswordChar = true }, modelFolder = new();
+    readonly TextBox custom = new(), projector = new(), template = new(), draftModel = new(), key = new() { UseSystemPasswordChar = true, ReadOnly = true }, modelFolder = new();
     // Experimental PolyStrata engine switch (PolyStrata.cs); off by default.
     readonly CheckBox showPoly = new ToggleSwitch { Text = "Enable PolyStrata" };
     readonly TextBox polyRoot = new(), basaltRoot = new(), basaltPack = new();
@@ -817,7 +817,7 @@ public sealed class MainForm : Form
         var hardwareDetails = Secondary("Detecting adapters…");
         hardwareText.Tag = hardwareDetails;
         Add(pcCard, hardwareDetails);
-        backendChoice.SelectedIndexChanged += async (_, _) => { if (!loading) await Run(async () => { if (runtime.Active) throw new InvalidOperationException("Stop the server before changing backend."); store.Value.Backend = backendChoice.Text; backend = await engine.Resolve(store.Value.Backend, hardware, Selected); UpdateHardwareText(); probe = await engine.Inspect(backend, Selected); version.Text = VersionText(); store.Save(); RefreshEstimates(); }); };
+        backendChoice.SelectedIndexChanged += async (_, _) => { if (!loading) await Run(async () => { if (runtime.Active) throw new InvalidOperationException("Stop the server before changing backend."); store.Value.Backend = backendChoice.Text; notice.Text = ""; backend = await ResolveBackend(Selected); UpdateHardwareText(); probe = await engine.Inspect(backend, Selected); version.Text = VersionText(); store.Save(); RefreshEstimates(); }); };
         runtimeChoice.SelectedIndexChanged += async (_, _) => { if (!loading) await Run(ChangeRuntime); };
     }
     void BuildAdvanced()
@@ -871,10 +871,10 @@ public sealed class MainForm : Form
         var local = Card(page, "This PC", "Works out of the box. Apps on this computer connect to the local address with the API key below.");
         localStatus.Font = new Font("Segoe UI Semibold", 9.75f);
         Add(local, localStatus);
-        Row(local, "Server port", Num(port, 1024, 65535), null, 130);
+        Row(local, "Server port", Num(port, 1024, 65535), "Stop the server to change its port.", 130);
         var showKey = Button("Show", () => { });
         showKey.Click += (_, _) => { key.UseSystemPasswordChar = !key.UseSystemPasswordChar; showKey.Text = key.UseSystemPasswordChar ? "Show" : "Hide"; };
-        Row(local, "API key", PathField(key, showKey, Button("Copy", () => Clipboard.SetText(store.Value.ApiKey))), "Apps send this key as \"Authorization: Bearer <key>\". Keep it private.", 130);
+        Row(local, "API key", PathField(key, showKey, Button("Copy", () => Clipboard.SetText(store.Value.ApiKey))), "Apps send this key as \"Authorization: Bearer <key>\". Keep it private. New key makes another one.", 130);
         Add(local, Flow(Button("Copy local URL", () => { RequireLiveConnection(); Clipboard.SetText($"http://127.0.0.1:{store.Value.Port}/v1"); notice.Text = "Local URL copied."; }), Button("Copy model ID", () => { RequireLiveConnection(); Clipboard.SetText(runtime.LiveModelId); notice.Text = "Model ID copied."; }), Button("New key", () => { if (runtime.Active) throw new InvalidOperationException("Stop the server before changing its API key."); store.Value.ApiKey = Settings.NewKey(); key.Text = store.Value.ApiKey; store.Save(); notice.Text = "New key saved. Update the apps that use it."; })));
         Add(local, network);
 
@@ -1251,13 +1251,19 @@ public sealed class MainForm : Form
         notice.Text = message;
     }
     // A chosen backend that cannot run here falls back to automatic detection instead of failing to open.
-    async Task<string> ResolveBackend()
+    async Task<string> ResolveBackend(Profile? profile = null)
     {
-        try { return await engine.Resolve(store.Value.Backend, hardware); }
+        try
+        {
+            string found = await engine.Resolve(store.Value.Backend, hardware, profile);
+            if (store.Value.Backend != "Auto" && found != store.Value.Backend)
+                notice.Text = $"{store.Value.Backend} has no usable device with this engine on this PC, so {found} is used instead.";
+            return found;
+        }
         catch (Exception ex) when (store.Value.Backend != "Auto")
         {
             notice.Text = $"{store.Value.Backend} isn't available on this PC ({runtime.Redact(ex.Message).Split('\n')[0]}). Using automatic detection instead.";
-            return await engine.Resolve("Auto", hardware);
+            return await engine.Resolve("Auto", hardware, profile);
         }
     }
     void SyncDefaultEngine()
@@ -1392,7 +1398,10 @@ public sealed class MainForm : Form
             // First launch: choose the engine before the backend is resolved, so the choice is used right away.
             if (!store.Value.WelcomeDone)
                 await RunEngineSetup(true, null);
+            bool newerBundled = await engine.PreferNewerBundled();
             backend = await ResolveBackend();
+            if (newerBundled)
+                notice.Text = $"This launcher's built-in llama.cpp b{EngineManager.BundledBuild} is newer than the one installed earlier and is now used. Roll back on the Engines page returns to the earlier one.";
             UpdateHardwareText();
             probe = await engine.Inspect(backend);
             version.Text = VersionText();
@@ -1547,7 +1556,7 @@ public sealed class MainForm : Form
                 return;
             info = parsed;
             bool repaired = engine.EnsureCompatibleProfile(p, parsed);
-            backend = await engine.Resolve(store.Value.Backend, hardware, p);
+            backend = await ResolveBackend(p);
             probe = await engine.Inspect(backend, p);
             UpdateHardwareText();
             version.Text = VersionText();
@@ -1645,7 +1654,8 @@ public sealed class MainForm : Form
         if (loading)
             return;
         var s = store.Value;
-        s.Port = (int)port.Value;
+        if (!runtime.Active) // the running server keeps its port, and is found again by it
+            s.Port = (int)port.Value;
         s.Lan = lan.Checked;
         s.ModelsDirectory = modelFolder.Text;
         if (Selected == null)
@@ -1911,6 +1921,15 @@ public sealed class MainForm : Form
         if (runtimeChoice.Text == Basalt.Runtime)
         {
             string root = basaltRoot.Text.Trim(), pack = basaltPack.Text.Trim();
+            if (!File.Exists(pack) && BasaltPack.IsPackPath(p.Path))
+                pack = p.Path;
+            // The pack field only shows once Basalt is the engine, so a missing pack is asked for here.
+            if (!File.Exists(pack) && info != null && Basalt.InstallProblem(root) == null && Basalt.Supports(root, info.Architecture))
+            {
+                using var d = new OpenFileDialog { Title = "Choose the Basalt pack for " + p.Name, Filter = "Basalt model pack|*.basalt", CheckFileExists = true, InitialDirectory = Path.GetDirectoryName(p.Path) };
+                if (d.ShowDialog(this) == DialogResult.OK)
+                    pack = d.FileName;
+            }
             string? problem = Basalt.Problem(root, pack, info);
             if (problem != null)
             {
@@ -1919,11 +1938,12 @@ public sealed class MainForm : Form
             }
             store.Value.BasaltRoot = root;
             p.BasaltPack = pack;
+            basaltPack.Text = pack; // before the next line, whose change event saves this field into the profile
             p.TurboQuantEnabled = false;
             turboEnabled.Checked = false;
         }
         p.RuntimeId = runtimeChoice.Text;
-        backend = await engine.Resolve(store.Value.Backend, hardware, p);
+        backend = await ResolveBackend(p);
         probe = await engine.Inspect(backend, p);
         unsaved = true;
         UpdateHardwareText();
@@ -1977,7 +1997,9 @@ public sealed class MainForm : Form
         cacheK.Enabled = cacheV.Enabled = true;
         cacheKSlider.Enabled = cacheVSlider.Enabled = true;
         customMemoryPanel.Visible = memorySafety.Text == "Custom";
-        cpuMoeLayers.Enabled = workingSetLimit.Enabled = moeCache.Enabled = cpuMoe.Checked && flashNext;
+        cpuMoeLayers.Enabled = workingSetLimit.Enabled = cpuMoe.Checked && flashNext;
+        // Only the Flash-Next runtime sizes an expert cache by itself; elsewhere the switch would do nothing.
+        moeCache.Enabled = cpuMoe.Checked && flashNext && (probe == null || new EngineCapabilities(probe.Help).HasFlag("--moe-cache"));
         // PolyStrata uses its own speculation, expert placement and RAM budget; only context and KV cache apply.
         if (runtimeChoice.Text == PolyStrata.Runtime || runtimeChoice.Text == Basalt.Runtime)
         {
@@ -2158,7 +2180,7 @@ public sealed class MainForm : Form
         bool repaired = engine.EnsureCompatibleProfile(Selected, info);
         if (repaired)
         {
-            backend = await engine.Resolve(store.Value.Backend, hardware, Selected);
+            backend = await ResolveBackend(Selected);
             probe = await engine.Inspect(backend, Selected);
             LoadProfile();
             notice.Text = "Flash-Next runtime and MTP-head selection were repaired before launch.";
@@ -2263,15 +2285,17 @@ public sealed class MainForm : Form
         foreach (var page in new[] { modelPage, advancedPage, networkPage })
             page.Enabled = !busy;
         backendChoice.Enabled = !runtime.Active && !busy;
+        port.Enabled = !runtime.Active;
         runtimeChoice.Enabled = Selected != null && !runtime.Active && !busy;
         bool live = runtime.Active || runtime.ExistingServer;
+        // The saved port, not port.Value: reading Value would commit a number that is still being typed.
         string lanAddress = lan.Checked ? Integration.LanAddress() : "";
-        network.Text = $"Listening on {(lan.Checked ? "0.0.0.0 (all adapters)" : "127.0.0.1 (this PC only)")}, port {port.Value} · server: {runtime.State}"
+        network.Text = $"Listening on {(lan.Checked ? "0.0.0.0 (all adapters)" : "127.0.0.1 (this PC only)")}, port {store.Value.Port} · server: {runtime.State}"
             + (runtime.LiveModelId.Length > 0 ? $" · model ID: {runtime.LiveModelId}" : "")
             + (runtime.LiveContext is int liveContext ? $" · context per slot: {liveContext:N0}" : "");
         localStatus.Text = live
-            ? $"✓ Running. Apps on this PC connect to http://127.0.0.1:{port.Value}/v1"
-            : $"✓ Ready. Once a model is started, apps on this PC connect to http://127.0.0.1:{port.Value}/v1";
+            ? $"✓ Running. Apps on this PC connect to http://127.0.0.1:{store.Value.Port}/v1"
+            : $"✓ Ready. Once a model is started, apps on this PC connect to http://127.0.0.1:{store.Value.Port}/v1";
         localStatus.ForeColor = positiveColor;
         bool externalEngine = Selected?.RuntimeId is PolyStrata.Runtime or Basalt.Runtime;
         if (!lan.Checked)
@@ -2286,7 +2310,7 @@ public sealed class MainForm : Form
         }
         else
         {
-            lanStatus.Text = $"On. Devices on your network connect to http://{lanAddress}:{port.Value}/v1"
+            lanStatus.Text = $"On. Devices on your network connect to http://{lanAddress}:{store.Value.Port}/v1"
                 + (live && (unsaved || restartRequired) ? " after you Save and Restart the model." : live ? "" : " once the model starts.");
             lanStatus.ForeColor = live && (unsaved || restartRequired) ? cautionColor : positiveColor;
         }

@@ -302,7 +302,10 @@ public static class GgufInspector
                 mtpTensor |= IsMtpTensor(t.Name);
             }
         info.HasPle |= info.Metadata.Keys.Any(k => k.StartsWith(info.Architecture + ".ple.", StringComparison.OrdinalIgnoreCase));
-        if (root.TryGetProperty("checkpoint", out var cp) && cp.TryGetProperty("experts", out var ex) && ex.TryGetProperty("format", out var fmt))
+        // A dense model's pack has "experts": null.
+        if (root.TryGetProperty("checkpoint", out var cp) && cp.ValueKind == System.Text.Json.JsonValueKind.Object
+            && cp.TryGetProperty("experts", out var ex) && ex.ValueKind == System.Text.Json.JsonValueKind.Object
+            && ex.TryGetProperty("format", out var fmt) && fmt.ValueKind == System.Text.Json.JsonValueKind.String)
             info.Quantization = (fmt.GetString() ?? "").ToUpperInvariant();
         info.Quantization += " (Basalt pack)";
         // Packs converted from a checkpoint keep no chat template. Every qwen4exp model (Qwen4, Qwen3.8 Flash-Next) reasons.

@@ -220,7 +220,9 @@ public sealed class RuntimeManager : IDisposable
                 logs.Dequeue();
             persistentLog?.WriteLine(safe);
             persistentLog?.Flush();
-            if (firstActionableCause.Length == 0
+            // While starting, the first error is the cause and later ones follow from it. A running server also logs
+            // refused requests as errors, so there only the latest can explain an exit.
+            if ((firstActionableCause.Length == 0 || State.StartsWith("Running", StringComparison.Ordinal))
                 && Regex.IsMatch(safe, @"(?i)(\b(error|fatal|failed|assert|exception)\b|\sE\s)"))
                 firstActionableCause = safe.Trim();
         }
@@ -454,7 +456,7 @@ public sealed class RuntimeManager : IDisposable
         if (poly)
         {
             if (!store.Value.PolyStrataEnabled)
-                throw new InvalidOperationException("PolyStrata is turned off. Enable it under Advanced, or choose another runtime for this model.");
+                throw new InvalidOperationException("PolyStrata is turned off. Enable it on the Engines page, or choose another runtime for this model.");
             if (PolyStrata.InstallProblem(store.Value.PolyStrataRoot) is string problem)
                 throw new InvalidOperationException(problem);
             if (!PolyStrata.Supports(m))
@@ -467,7 +469,7 @@ public sealed class RuntimeManager : IDisposable
             PolyStrata.EnsureAlias(launch.PolyStrataConfig, p.Alias);
             polyNote = PolyStrata.ApplyLaunchSettings(launch.PolyStrataConfig, launch.Options.I("ContextSize"),
                 launch.Options.S("CacheK", "Q8_0"), launch.Options.S("CacheV", "Q8_0"),
-                launch.Options.I("PolyParallelSlots", PolyStrata.ReadParallel(launch.PolyStrataConfig)));
+                launch.Options.I("PolyParallelSlots", PolyStrata.ReadParallel(launch.PolyStrataConfig)), m.Architecture);
         }
         var args = poly ? PolyStrata.Arguments(store.Value, launch) : basalt ? Basalt.Arguments(store.Value, launch, m, Hardware.TotalRamGiB()) : Arguments.Build(launch, store.Value, m, backend, probe.Help);
         LaunchSummary = Arguments.Sanitize(args, store.Value, p);
@@ -479,9 +481,9 @@ public sealed class RuntimeManager : IDisposable
         firstActionableCause = "";
         Log("Starting engine. " + LaunchSummary);
         if (poly)
-            Log($"PolyStrata run config: max context {launch.Options.I("ContextSize")}, KV {PolyStrata.KvFor(launch.Options.S("CacheK", "Q8_0"), launch.Options.S("CacheV", "Q8_0")).Kv}. {polyNote}");
+            Log($"PolyStrata run config: max context {launch.Options.I("ContextSize")}, KV {PolyStrata.ConfigKv(launch.PolyStrataConfig) ?? "engine default"}. {polyNote}");
         string executable = poly ? PolyStrata.Python(store.Value.PolyStrataRoot) : basalt ? Basalt.Python(store.Value.BasaltRoot) : engine.Executable(backend, launch);
-        var start = new ProcessStartInfo(executable) { UseShellExecute = false, CreateNoWindow = true, RedirectStandardOutput = true, RedirectStandardError = true, WorkingDirectory = poly ? store.Value.PolyStrataRoot : basalt ? store.Value.BasaltRoot : Path.GetDirectoryName(executable)! };
+        var start = new ProcessStartInfo(executable) { UseShellExecute = false, CreateNoWindow = true, RedirectStandardOutput = true, RedirectStandardError = true, WorkingDirectory = poly ? PolyStrata.Home(store.Value.PolyStrataRoot) : basalt ? store.Value.BasaltRoot : Path.GetDirectoryName(executable)! };
         if (external)
         {
             start.Environment["PYTHONUNBUFFERED"] = "1";
@@ -497,7 +499,7 @@ public sealed class RuntimeManager : IDisposable
             start.Environment["TURBO_AUTO_ASYMMETRIC"] = "0";
         foreach (var arg in args)
             start.ArgumentList.Add(arg);
-        EventHandler exited = (sender, _) => { if (!stopping) { DrainOutput(); Error = firstActionableCause.Length > 0 ? firstActionableCause : "Server exited with code " + ((Process)sender!).ExitCode + ". Open Logs for details."; Log(Error); SetState("Crashed"); } };
+        EventHandler exited = (sender, _) => { if (!stopping) { DrainOutput(); string cause = firstActionableCause; Error = $"Server exited with code {((Process)sender!).ExitCode}." + (cause.Length > 0 ? " Last error: " + cause : " Open Logs for details."); Log(Error); SetState("Crashed"); } };
         if (!external)
         {
             process = new()
@@ -616,6 +618,7 @@ public sealed class RuntimeManager : IDisposable
                             store.Value.StartupFailed = false;
                             store.Value.StartupRecovery = null;
                             store.Save();
+                            lock (gate) firstActionableCause = "";
                             Error = LiveContext is int actual && actual != launch.Options.I("ContextSize")
                                 ? $"Server is running with {actual:N0} effective context; the selected value is {launch.Options.I("ContextSize"):N0}."
                                 : polyNote;
@@ -764,7 +767,7 @@ public sealed class RuntimeManager : IDisposable
         var report = new
         {
             Application = "llama.cpp Launcher",
-            Version = "1.2.1",
+            Version = Application.ProductVersion.Split('+')[0],
             Engine = version,
             Windows = Environment.OSVersion.ToString(),
             Hardware = h,

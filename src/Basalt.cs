@@ -230,6 +230,10 @@ public static class Basalt
         // RAM below it. A Custom memory policy states how much to keep free, so that amount is held instead.
         if (p.MemorySafety == "Custom" && p.CustomRamReserveGiB > 0)
             args.AddRange(new[] { "--ram-reserve-mib", ((long)Math.Round(p.CustomRamReserveGiB * 1024)).ToString(CultureInfo.InvariantCulture) });
+        // Defaults for requests that name none, as with llama.cpp. Basalt has --reasoning-effort since 0.5.
+        if (model?.Reasoning == true && (HasFlagTable(s.BasaltRoot) || Source(s.BasaltRoot, "serve", "config.py").Contains("\"--reasoning-effort\"", StringComparison.Ordinal)))
+            args.AddRange(new[] { "--reasoning-effort", p.Options.B("Thinking") ? p.Options.S("ReasoningEffort", "medium").ToLowerInvariant() : "none" });
+        args.AddRange(new[] { "--temperature", p.Options.S("Temperature", "0.7") });
         if (PleInRam(model, ramGiB)) args.AddRange(new[] { "--ple-io", "ram" });
         return args;
     }

@@ -494,6 +494,26 @@ public static class SelfTests
                 && PolyStrata.KvFor("Q4_0", "Q4_0") == ("q4_0", "") && PolyStrata.KvFor("F16", "F16").Kv == "int8"
                 && PolyStrata.KvFor("F16", "F16").Note.Length > 0 && PolyStrata.KvFor("Q4_0", "Q8_0").Kv == "int8"
                 && PolyStrata.KvFor("Q8_0", "IQ4_NL").Kv == "k8v4");
+            Check("PolyStrata's shared engine gets a KV format each model family accepts",
+                PolyStrata.PolyKvFor("qwen35moe", "Q8_0", "Q8_0") == ("q8_0", "") && PolyStrata.PolyKvFor("QWEN35MOE", "Q4_0", "Q4_0").Kv == "q4_0"
+                && PolyStrata.PolyKvFor("gemma4", "Q8_0", "Q8_0").Kv == "int8" && PolyStrata.PolyKvFor("qwen4exp", "Q8_0", "Q4_0") == ("k8v4", "")
+                && PolyStrata.PolyKvFor("flint", "Q4_0", "Q4_0").Kv == "q8_0" && PolyStrata.PolyKvFor("glm5next", "Q8_0", "Q8_0").Kv == null
+                && PolyStrata.PolyKvFor("qwen35moe", "F16", "F16") == (null, ""));
+            string sharedConfig = Path.Combine(polyRoot, "strata-shared.json");
+            File.WriteAllText(sharedConfig, new JsonObject { ["exe"] = "engine/strata-poly.exe", ["args"] = new JsonArray("--max-context", "8192", "--kv", "int8") }.ToJsonString());
+            PolyStrata.ApplyLaunchSettings(sharedConfig, 32768, "Q8_0", "Q8_0", null, "qwen35moe");
+            string? sharedKv = PolyStrata.ConfigKv(sharedConfig);
+            PolyStrata.ApplyLaunchSettings(sharedConfig, 32768, "F16", "F16", null, "qwen35moe");
+            Check("A PolyStrata run config of the shared engine is written with that format", sharedKv == "q8_0" && PolyStrata.ConfigKv(sharedConfig) == null);
+            File.Delete(sharedConfig);
+            string newLayout = Path.Combine(root, "poly-terminal"), terminalHome = Path.Combine(newLayout, "terminal");
+            Directory.CreateDirectory(Path.Combine(terminalHome, "serve"));
+            Directory.CreateDirectory(Path.Combine(terminalHome, ".venv", "Scripts"));
+            File.WriteAllText(Path.Combine(terminalHome, "serve", "server.py"), "");
+            File.WriteAllText(Path.Combine(terminalHome, ".venv", "Scripts", "python.exe"), "");
+            File.Copy(polyConfig, Path.Combine(terminalHome, "strata-new.json"));
+            Check("A PolyStrata checkout with everything under terminal is recognised", PolyStrata.InstallProblem(newLayout) == null
+                && PolyStrata.Configs(newLayout).Count() == 1 && PolyStrata.Home(polyRoot) == polyRoot);
             string ctxConfig = Path.Combine(polyRoot, "strata-ctx.json");
             File.WriteAllText(ctxConfig, new JsonObject { ["exe"] = "e", ["args"] = new JsonArray("--pack", "p", "--max-context", "131072", "--kv", "int8", "--spec", "4") }.ToJsonString());
             PolyStrata.ApplyLaunchSettings(ctxConfig, 65536, "Q8_0", "Q4_0");
@@ -625,6 +645,18 @@ public static class SelfTests
             Check("Other Basalt models keep their drafter's own window, take slots only when they have them, and hold a Custom RAM reserve",
                 !denseArgs.Contains("--spec") && denseArgs[denseArgs.IndexOf("--max-running") + 1] == "2" && !oneSlotArgs.Contains("--max-running")
                 && denseArgs[denseArgs.IndexOf("--ram-reserve-mib") + 1] == "10240" && !basaltArgs.Contains("--ram-reserve-mib"));
+            var thinker = new Profile { RuntimeId = Basalt.Runtime, BasaltPack = basaltPack, Alias = "thinker" };
+            thinker.Options["Temperature"] = 0.2;
+            var thinkOff = Basalt.Arguments(basaltSettings, thinker, new ModelInfo { Architecture = "qwen4exp", Reasoning = true });
+            thinker.Options["Thinking"] = true;
+            thinker.Options["ReasoningEffort"] = "Low";
+            var thinkLow = Basalt.Arguments(basaltSettings, thinker, new ModelInfo { Architecture = "qwen4exp", Reasoning = true });
+            Check("Thinking, effort and temperature reach Basalt", thinkOff[thinkOff.IndexOf("--reasoning-effort") + 1] == "none"
+                && thinkLow[thinkLow.IndexOf("--reasoning-effort") + 1] == "low" && thinkOff[thinkOff.IndexOf("--temperature") + 1] == "0.2"
+                && !denseArgs.Contains("--reasoning-effort") && !basaltArgs.Contains("--reasoning-effort"));
+            string densePack = Path.Combine(root, "dense.basalt");
+            WriteBasaltPack(densePack, 2, 0, Array.Empty<(string, byte[])[]>(), ("meta", Encoding.UTF8.GetBytes("{\"gguf_kv\":{\"general.architecture\":\"qwen4exp\"},\"checkpoint\":{\"experts\":null}}")));
+            Check("A dense model's Basalt pack is read", GgufInspector.Inspect(densePack).Architecture == "qwen4exp");
             Directory.Delete(Path.Combine(basaltRoot, "data"), true);
             Directory.Delete(Path.Combine(basaltRoot, "serve", "models"), true);
             polyStore.Value.Models.Add(basaltProfile);
@@ -694,6 +726,33 @@ public static class SelfTests
             WritePleShard(otherEmbeddings, 1, "other", false);
             var other = GgufInspector.Inspect(otherEmbeddings);
             Check("Per-layer embeddings alone do not imply learned n-grams", !other.HasPle && other.PleParameters == 0);
+            string oldQwen = Path.Combine(root, "old-qwen.json");
+            File.WriteAllText(oldQwen, "{\"SchemaVersion\":3,\"Port\":9999,\"ActiveModelId\":\"q1\",\"Models\":[{\"Id\":\"q1\",\"DisplayName\":\"Old\",\"Model\":\"C:\\\\old.gguf\",\"ModelAlias\":\"old\"},{\"Id\":\"q2\",\"DisplayName\":\"Same\",\"Model\":\"C:\\\\mine.gguf\",\"ModelAlias\":\"same\"}]}");
+            var mergeStore = new ConfigStore(Path.Combine(root, "merge"));
+            mergeStore.Value.ApiKey = "my-key";
+            mergeStore.Value.Port = 8123;
+            mergeStore.Value.BasaltRoot = @"C:\basalt";
+            mergeStore.Value.CustomEngines.Add(new CustomEngine { Name = "mine", Folder = @"C:\mine" });
+            mergeStore.Value.Models.Add(new Profile { Name = "Keep", Path = @"C:\keep.gguf" });
+            mergeStore.Value.Models.Add(new Profile { Name = "Mine", Path = @"C:\mine.gguf" });
+            mergeStore.Save();
+            mergeStore.Import(oldQwen);
+            var merged = new ConfigStore(mergeStore.Root).Value;
+            var freshStore = new ConfigStore(Path.Combine(root, "merge-fresh"));
+            freshStore.Import(oldQwen);
+            Check("Importing Qwen profiles adds to existing models and keeps the engines, port and key",
+                merged.ApiKey == "my-key" && merged.Port == 8123 && merged.BasaltRoot == @"C:\basalt" && merged.CustomEngines.Count == 1
+                && merged.Models.Select(x => x.Name).SequenceEqual(new[] { "Keep", "Same", "Old" }) && merged.ActiveId == "q1"
+                && Directory.GetFiles(mergeStore.Root, "settings.before-import-*.json").Length == 1
+                && freshStore.Value.Models.Count == 2 && freshStore.Value.Port == 9999 && freshStore.Value.ApiKey.Length == 64);
+            Check("GPU detection keeps identical cards apart and puts the card to estimate for first",
+                Hardware.MergeGpus(new() { new("GTX 1650", "NVIDIA", 4, 3, true), new("RTX 4090", "NVIDIA", 24, 22, true), new("Radeon 780M", "AMD", 0.5, 0.4, true) },
+                    "NVIDIA GeForce RTX 3090, 24576, 24000\nNVIDIA GeForce GTX 1650, 4096, 4000\nNVIDIA GeForce RTX 3090, 24576, 20000\n") is { Count: 4 } cards
+                && cards[0].TotalGiB == 24 && cards[1].TotalGiB == 24 && cards[2].TotalGiB == 4 && cards[3].Vendor == "AMD"
+                && Hardware.MergeGpus(new() { new("Radeon 780M", "AMD", 0.5, 0.4, true), new("RX 9070", "AMD", 16, 14, true) }, "")[0].Name == "RX 9070");
+            Check("GPU devices of any custom build are recognised, a BLAS device is not",
+                EngineManager.HasGpuDevice("Available devices:\n  ROCm0: AMD Radeon RX 9070 (16368 MiB, 16000 MiB free)\n")
+                && !EngineManager.HasGpuDevice("Available devices:\n  BLAS: OpenBLAS (32000 MiB, 32000 MiB free)\n") && !EngineManager.HasGpuDevice("Available devices:\n"));
             var featureProbe = new EngineCapabilities("--reasoning-effort VALUE\n--spec-type [none|ngram-map-k4v]\n--draft-max N  the argument has been removed. use --spec-draft-n-max\n--spec-draft-n-max N\n--model-draft FILE\n");
             Check("Runtime flags require exact names", !featureProbe.HasFlag("--reasoning") && featureProbe.HasFlag("--reasoning-effort"));
             var preserveProbe = new EngineCapabilities("--reasoning-preserve, --no-reasoning-preserve\n    preserve reasoning trace\n");
@@ -769,7 +828,26 @@ public static class SelfTests
             Check("Installed server build metadata parses", serverVersionParsed && serverBuild == 10549);
             var engine = new EngineManager(AppContext.BaseDirectory, root);
             var probe = await engine.Inspect("CPU");
-            Check("Bundled CPU runtime starts", probe.Version.Contains("12973"));
+            Check("Bundled CPU runtime starts and is the build in dependencies.lock.json",
+                EngineManager.TryBuildNumber(probe.Version, out int bundledBuild) && bundledBuild == EngineManager.BundledBuild);
+            var flatEngine = new EngineManager(AppContext.BaseDirectory, root) { CustomFolder = _ => Path.GetDirectoryName(engine.Executable("CPU")) };
+            Check("CUDA chosen for a build without a CUDA device falls back instead of failing at start",
+                await flatEngine.Resolve("CUDA", new Hardware(), new Profile { RuntimeId = CustomEngine.IdFor("cpu build") }) == "CPU");
+            // An engine installed by the Updates button, then a launcher that bundles a newer one.
+            string newerApp = Path.Combine(root, "newer-app"), stagedData = Path.Combine(root, "staged-data");
+            string bundledCopy = Path.Combine(newerApp, "runtime", "bundled"), brokenEngine = Path.Combine(stagedData, "engines", "old");
+            Directory.CreateDirectory(Path.Combine(bundledCopy, "cpu"));
+            Directory.CreateDirectory(brokenEngine);
+            File.WriteAllText(Path.Combine(bundledCopy, "cpu", "llama-server.exe"), "");
+            void WriteState(string current) => File.WriteAllText(Path.Combine(stagedData, "engine-state.json"), JsonSerializer.Serialize(new EngineState { Current = current }));
+            WriteState(brokenEngine);
+            bool replacedBroken = await new EngineManager(newerApp, stagedData).PreferNewerBundled();
+            var afterReplace = new EngineManager(newerApp, stagedData);
+            bool brokenOk = replacedBroken && afterReplace.Root == bundledCopy && afterReplace.CanRollback && !await afterReplace.PreferNewerBundled();
+            WriteState(engine.Root);
+            var sameBuild = new EngineManager(newerApp, stagedData);
+            Check("A newly bundled engine replaces an older or broken installed one once, and keeps it for roll back",
+                brokenOk && !await sameBuild.PreferNewerBundled() && sameBuild.Root == engine.Root);
             p.Acceleration = "Off";
             p.Ngram = "Off";
             var plain = Arguments.Build(p, store.Value, model, "CPU", probe.Help);
@@ -784,6 +862,8 @@ public static class SelfTests
             Check("Generic model has no Qwen reasoning or projector", !plain.Contains("--reasoning") && !plain.Contains("--mmproj") && !plain.Contains("--chat-template-file"));
             p.Options["MtpDraftMax"] = 7;
             plain = Arguments.Build(p, store.Value, model, "CPU", probe.Help);
+            Check("The prompt cache is limited to what the memory estimate counts",
+                plain[plain.IndexOf("--cache-ram") + 1] == Arguments.PromptCacheMiB(p).ToString() && Arguments.PromptCacheMiB(p) == 2048);
             Check("Inactive speculative values persist without conflicting flags", p.Options.I("MtpDraftMax") == 7 && !plain.Contains("--spec-type"));
             p.Ngram = "ngram-map-k";
             var ngram = Arguments.Build(p, store.Value, model, "CPU", probe.Help);
@@ -1014,8 +1094,8 @@ public static class SelfTests
                 store.Import(@"C:\Models\Qwen3.8-Local.json");
                 var legacy = JsonNode.Parse(File.ReadAllText(@"C:\Models\Qwen3.8-Local.json"))!.AsObject();
                 var selected = store.Value.Models.Single(x => x.Id == store.Value.ActiveId);
-                Check("All existing profiles imported", store.Value.Models.Count == legacy["Models"]!.AsArray().Count);
-                Check("Current Qwen settings retained", selected.Options.I("ContextSize") == legacy.I("ContextSize") && selected.Options.S("CacheK") == legacy.S("CacheK") && selected.Alias == legacy.S("ModelAlias") && store.Value.ApiKey == legacy.S("ApiKey") && store.Value.Lan == legacy.B("LanAccess"));
+                Check("All existing profiles imported", store.Value.Models.Count(x => x.Legacy) == legacy["Models"]!.AsArray().Count);
+                Check("Current Qwen settings retained", selected.Options.I("ContextSize") == legacy.I("ContextSize") && selected.Options.S("CacheK") == legacy.S("CacheK") && selected.Alias == legacy.S("ModelAlias"));
                 var metadata = GgufInspector.Inspect(selected.Path);
                 File.WriteAllText(Path.Combine(output, "qwen-metadata.json"), JsonSerializer.Serialize(new
                 {
@@ -1134,7 +1214,7 @@ public static class SelfTests
                 using (var observer = new RuntimeManager(genericStore))
                 {
                     Check("Reopened launcher recovers the live model and context without launching another process", await observer.ReconcileExisting(genericStore.Value.Models) && observer.ExistingServer && observer.LiveProfile == generic && observer.LiveModelId == generic.Alias && observer.LiveContext == 2048 && runner.ProcessId == runningPid);
-                    var wrongSelection = new Profile { Alias = "not-the-running-model", Path = generic.Path };
+                    var wrongSelection = new Profile { Alias = "not-the-running-model", Path = Path.Combine(root, "another-model.gguf") };
                     Check("Other model on occupied port is identified before a duplicate launch", await observer.ReconcileExisting(wrongSelection) && observer.ExistingServer && observer.State == "Different server on port");
                 }
                 var wrongKeyStore = new ConfigStore(genericStore.Root, false);

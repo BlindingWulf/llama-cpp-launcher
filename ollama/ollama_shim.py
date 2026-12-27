@@ -268,7 +268,7 @@ def openai_messages(msgs) -> list[dict]:
 
 
 def openai_request(req: dict, model_id: str, messages: list[dict]) -> dict:
-    body = {"model": model_id, "messages": messages, "stream": True}
+    body = {"model": model_id, "messages": messages, "stream": True, "stream_options": {"include_usage": True}}
     opts = req.get("options") if isinstance(req.get("options"), dict) else {}
     body.update({k: opts[k] for k in OPTIONS if opts.get(k) is not None})
     if isinstance(opts.get("num_predict"), int) and opts["num_predict"] > 0:
@@ -298,7 +298,7 @@ def error_text(raw: bytes) -> str:
 
 def stream_events(resp):
     """The upstream's SSE answer as ("content" | "thinking", text) pieces, then ("end", (finish, usage, calls))."""
-    calls, finish, usage = {}, "stop", {}
+    calls, finish, usage, done = {}, None, {}, False
     try:
         for line in iter(resp.readline, b""):
             line = line.strip()
@@ -306,6 +306,7 @@ def stream_events(resp):
                 continue                            # blank lines and ": keep-alive" comments
             data = line[5:].strip()
             if data == b"[DONE]":
+                done = True
                 break
             try:
                 chunk = json.loads(data)
@@ -316,7 +317,8 @@ def stream_events(resp):
             usage = chunk.get("usage") or usage
             if not chunk.get("usage") and isinstance(chunk.get("timings"), dict):    # llama-server's counts
                 t = chunk["timings"]
-                usage = {"prompt_tokens": t.get("prompt_n") or 0, "completion_tokens": t.get("predicted_n") or 0}
+                usage = {"prompt_tokens": (t.get("cache_n") or 0) + (t.get("prompt_n") or 0),
+                         "completion_tokens": t.get("predicted_n") or 0}
             for ch in chunk.get("choices") or []:
                 d = ch.get("delta") or {}
                 if d.get("reasoning_content") or d.get("reasoning"):
@@ -330,7 +332,9 @@ def stream_events(resp):
                 finish = ch.get("finish_reason") or finish
     except OSError as e:
         raise UpstreamError(f"the connection to LlamaLauncher's server was lost ({e})") from e
-    yield "end", (finish, usage, [calls[i] for i in sorted(calls)])
+    if not done and finish is None:                 # closed part-way: not an answer, and its tool calls are cut off
+        raise UpstreamError("LlamaLauncher's server stopped before the answer was complete")
+    yield "end", (finish or "stop", usage, [calls[i] for i in sorted(calls)])
 
 
 def ollama_calls(calls: list[dict]) -> list[dict]:

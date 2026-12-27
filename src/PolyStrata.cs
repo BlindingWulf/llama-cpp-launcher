@@ -13,11 +13,18 @@ public static class PolyStrata
     public const string LegacyRuntime = "PolyStrata (Experimental)";
     // Architectures its engines load (docs/BACKENDS.md); the server refuses any other GGUF by name.
     public static readonly string[] Architectures =
-        { "qwen4exp", "glm5-next", "qwen35moe", "gemma4", "deepseek4", "lfm2moe", "flint", "kolibri1", "clover_moe" };
+        { "qwen4exp", "glm5-next", "glm5next", "qwen35moe", "qwen3next", "gemma4", "deepseek4", "lfm2moe", "flint", "kolibri1", "clover_moe",
+          "inkling2", "inkling2_loop", "nemochonk" };
     public static bool Supports(ModelInfo m) =>
         Architectures.Contains(m.Architecture, StringComparer.OrdinalIgnoreCase);
-    public static string Python(string root) => Path.Combine(root, ".venv", "Scripts", "python.exe");
-    public static string Server(string root) => Path.Combine(root, "serve", "server.py");
+    // Newer releases keep everything but the engine's source in the checkout's terminal folder.
+    public static string Home(string root)
+    {
+        string terminal = Path.Combine(root, "terminal");
+        return File.Exists(Path.Combine(terminal, "serve", "server.py")) ? terminal : root;
+    }
+    public static string Python(string root) => Path.Combine(Home(root), ".venv", "Scripts", "python.exe");
+    public static string Server(string root) => Path.Combine(Home(root), "serve", "server.py");
     // The vision encoder's directory (server.py work_dir(): strata-vision-* in the temp directory, else the server's
     // working directory or the system drive's root) holds the encoded pictures of requests, and PolyStrata never
     // removes it, not even when it stops. Remove those of servers that have ended: one created after a running
@@ -38,7 +45,7 @@ public static class PolyStrata
                                 oldestLive = process.StartTime;
                         }
                         catch (Exception) { } // exited meanwhile
-        var parents = new[] { Path.GetTempPath(), Environment.GetEnvironmentVariable("TEMP") ?? "", root, Path.GetPathRoot(Environment.SystemDirectory) ?? "" };
+        var parents = new[] { Path.GetTempPath(), Environment.GetEnvironmentVariable("TEMP") ?? "", root, Home(root), Path.GetPathRoot(Environment.SystemDirectory) ?? "" };
         int left = 0;
         foreach (string parent in parents.Where(d => d.Length > 0 && Directory.Exists(d)).Select(d => Path.GetFullPath(d).TrimEnd('\\')).Distinct(StringComparer.OrdinalIgnoreCase))
             foreach (var dir in new DirectoryInfo(parent).EnumerateDirectories("strata-vision-*").ToList())
@@ -61,15 +68,16 @@ public static class PolyStrata
         return left;
     }
     public static string? InstallProblem(string root) =>
-        string.IsNullOrWhiteSpace(root) || !Directory.Exists(root) ? "Choose the PolyStrata folder under Advanced."
-        : !File.Exists(Server(root)) ? "The selected folder is not a PolyStrata checkout (serve\\server.py is missing)."
+        string.IsNullOrWhiteSpace(root) || !Directory.Exists(root) ? "Choose the PolyStrata folder on the Engines page."
+        : !File.Exists(Server(root)) ? "The selected folder is not a PolyStrata checkout (neither serve\\server.py nor terminal\\serve\\server.py was found)."
         : !File.Exists(Python(root)) ? "PolyStrata's Python environment is missing. Run its setup once (START-HERE.bat or python setup.py)."
         : null;
     // Run configs are strata-<model>.json with an "exe" and "args"; strata-*.shared-settings.json are not configs.
     public static IEnumerable<string> Configs(string root)
     {
-        if (!Directory.Exists(root))
+        if (string.IsNullOrWhiteSpace(root) || !Directory.Exists(root))
             yield break;
+        root = Home(root);
         foreach (var file in Directory.EnumerateFiles(root, "strata-*.json"))
         {
             if (file.EndsWith(".shared-settings.json", StringComparison.OrdinalIgnoreCase))
@@ -170,7 +178,33 @@ public static class PolyStrata
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or System.Text.Json.JsonException or InvalidOperationException or ArgumentException) { return 1; }
     }
 
-    public static string ApplyLaunchSettings(string config, int context, string cacheK, string cacheV, int? parallel = null)
+    // strata-poly.exe and strata-glm.exe run every family but Flash-Next's own engine. Each family there takes its own
+    // cache formats and stops at load on another one; without --kv they use fp16. Null: leave --kv out.
+    public static (string? Kv, string Note) PolyKvFor(string architecture, string cacheK, string cacheV)
+    {
+        static bool Full(string t) => t.ToUpperInvariant() is "F16" or "BF16" or "F32";
+        static bool Four(string t) => KvFor(t, t).Kv == "q4_0";
+        bool four = Four(cacheK) && Four(cacheV);
+        string? kv = Full(cacheK) && Full(cacheV) ? null : architecture.ToLowerInvariant() switch
+        {
+            "gemma4" => "int8",
+            "qwen4exp" => four ? "q4_0" : !Four(cacheK) && Four(cacheV) ? "k8v4" : "q8_0",
+            "qwen35moe" or "clover_moe" or "inkling2" or "inkling2_loop" => four ? "q4_0" : "q8_0",
+            "kolibri1" or "flint" or "lfm2moe" or "nemochonk" => "q8_0",
+            _ => null
+        };
+        bool Is(string k, string v) => cacheK.Equals(k, StringComparison.OrdinalIgnoreCase) && cacheV.Equals(v, StringComparison.OrdinalIgnoreCase);
+        bool exact = kv switch { null => Is("F16", "F16"), "q4_0" => Is("Q4_0", "Q4_0"), "k8v4" => Is("Q8_0", "Q4_0"), _ => Is("Q8_0", "Q8_0") };
+        return (kv, exact ? "" : $"PolyStrata has no {cacheK}/{cacheV} KV cache for this model; it uses {kv ?? "its default, fp16"}.");
+    }
+    static string EngineName(JsonObject config) => Path.GetFileNameWithoutExtension((config["exe"]?.ToString() ?? "").Replace('/', '\\').Split('\\')[^1]).ToLowerInvariant();
+    public static string? ConfigKv(string config)
+    {
+        var args = (JsonNode.Parse(File.ReadAllText(config))?["args"] as JsonArray ?? new()).Select(x => x?.ToString() ?? "").ToList();
+        int i = args.IndexOf("--kv");
+        return i >= 0 && i + 1 < args.Count ? args[i + 1] : null;
+    }
+    public static string ApplyLaunchSettings(string config, int context, string cacheK, string cacheV, int? parallel = null, string architecture = "")
     {
         var o = JsonNode.Parse(File.ReadAllText(config))!.AsObject();
         var args = (o["args"] as JsonArray ?? throw new InvalidDataException("The PolyStrata run config has no engine arguments.")).Select(x => x?.ToString() ?? "").ToList();
@@ -181,7 +215,9 @@ public static class PolyStrata
             if (i >= 0 && i + 1 < args.Count) args[i + 1] = value;
             else args.AddRange(new[] { flag, value });
         }
-        var (kv, note) = KvFor(cacheK, cacheV);
+        (string? kv, string note) = EngineName(o) is "strata-poly" or "strata-glm" ? PolyKvFor(architecture, cacheK, cacheV) : KvFor(cacheK, cacheV);
+        if (args.Contains("--basinkv")) // the paged cache has a format of its own and refuses --kv
+            (kv, note) = (null, "");
         Set("--max-context", context.ToString(System.Globalization.CultureInfo.InvariantCulture));
         Set("--kv", context > 8192 ? kv : null);
         var updated = new JsonArray(args.Select(a => (JsonNode)JsonValue.Create(a)!).ToArray());
@@ -228,7 +264,11 @@ public static class PolyStrata
         log(await Run("git", $"-C \"{root}\" fetch --depth 1 --no-tags origin tag {tag}", root, TimeSpan.FromMinutes(10)));
         log(await Run("git", $"-C \"{root}\" checkout --detach {tag}", root, TimeSpan.FromMinutes(2)));
         File.WriteAllText(StatePath(root), new JsonObject { ["Current"] = tag, ["Previous"] = current }.ToJsonString());
-        log(await Run(Python(root), "setup.py --update --yes --no-browser", root, TimeSpan.FromMinutes(45)));
+        // Setup moves an older install's configs and engine into terminal itself, but it runs from the environment.
+        string home = Home(root), oldVenv = Path.Combine(root, ".venv"), venv = Path.Combine(home, ".venv");
+        if (home != root && !Directory.Exists(venv) && Directory.Exists(oldVenv))
+            Directory.Move(oldVenv, venv);
+        log(await Run(Python(root), "setup.py --update --yes --no-browser", home, TimeSpan.FromMinutes(45)));
     }
     public static async Task<string> Rollback(string root, Action<string> log)
     {
@@ -238,8 +278,12 @@ public static class PolyStrata
             throw new InvalidOperationException("No earlier PolyStrata release is recorded to roll back to.");
         string current = await InstalledVersion(root);
         log(await Run("git", $"-C \"{root}\" fetch --depth 1 --no-tags origin tag {previous}", root, TimeSpan.FromMinutes(10)));
+        if (Home(root) != root)
+            try { await Run("git", $"-C \"{root}\" cat-file -e {previous}:terminal/setup.py", root, TimeSpan.FromSeconds(20)); }
+            catch (InvalidOperationException)
+            { throw new InvalidOperationException($"PolyStrata {previous} uses the older folder layout, which this install has already been moved out of. Install {previous} in a new folder instead."); }
         log(await Run("git", $"-C \"{root}\" checkout --detach {previous}", root, TimeSpan.FromMinutes(2)));
-        log(await Run(Python(root), "setup.py --rollback-engine --yes --no-browser", root, TimeSpan.FromMinutes(20)));
+        log(await Run(Python(root), "setup.py --rollback-engine --yes --no-browser", Home(root), TimeSpan.FromMinutes(20)));
         File.WriteAllText(StatePath(root), new JsonObject { ["Current"] = previous, ["Previous"] = current }.ToJsonString());
         return previous;
     }

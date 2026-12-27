@@ -57,20 +57,27 @@ public sealed class Hardware
             using var p = Process.Start(start)!;
             var output = p.StandardOutput.ReadToEndAsync();
             if (p.WaitForExit(4000) && p.ExitCode == 0)
-                foreach (var line in output.Result.Split('\n', StringSplitOptions.RemoveEmptyEntries))
-                {
-                    var v = line.Split(',');
-                    if (v.Length == 3 && double.TryParse(v[1].Trim(), out var total) && double.TryParse(v[2].Trim(), out var free))
-                    {
-                        h.Gpus.RemoveAll(g => g.Name.Contains(v[0].Trim(), StringComparison.OrdinalIgnoreCase));
-                        h.Gpus.Insert(0, new(v[0].Trim(), "NVIDIA", total / 1024, free / 1024, false));
-                    }
-                }
+                h.Gpus = MergeGpus(h.Gpus, output.Result);
             else if (!p.HasExited)
                 p.Kill();
         }
         catch { }
+        h.Gpus = MergeGpus(h.Gpus, "");
         return h;
+    }
+    // nvidia-smi knows the free memory and lists identical cards one by one, so its rows replace Windows' NVIDIA
+    // entries. The first card is the one estimates use: NVIDIA first, then the largest, never a small or built-in one.
+    public static List<Gpu> MergeGpus(List<Gpu> gpus, string nvidiaSmi)
+    {
+        var rows = new List<Gpu>();
+        foreach (var line in nvidiaSmi.Split('\n', StringSplitOptions.RemoveEmptyEntries))
+        {
+            var v = line.Split(',');
+            if (v.Length == 3 && double.TryParse(v[1].Trim(), out var total) && double.TryParse(v[2].Trim(), out var free))
+                rows.Add(new(v[0].Trim(), "NVIDIA", total / 1024, free / 1024, false));
+        }
+        return (rows.Count > 0 ? gpus.Where(g => g.Vendor != "NVIDIA").Concat(rows) : gpus)
+            .OrderByDescending(g => g.Vendor == "NVIDIA").ThenByDescending(g => g.TotalGiB).ToList();
     }
     public string Summary => $"{string.Join("  •  ", Gpus.Select(g => $"{g.Name}  ·  {g.TotalGiB:0.#} GB VRAM"))}\n{Cpu}  ·  {PhysicalCores}C / {LogicalCores}T  ·  {RamGiB:0} GB RAM ({AvailableRamGiB:0} GB available)";
 }
@@ -183,7 +190,7 @@ public static class MemoryEstimator
         double vram = modelVram + kvVram + runtimeVram;
         double configuredWorkingSet = flashNextHybrid ? o.I("WorkingSetLimitGiB", 65) : 0;
         double ram = configuredWorkingSet > 0 ? configuredWorkingSet
-            : ramWeights + buffers + kv * (1 - fraction) + Math.Min(weights, 2.0) + o.I("PromptCacheMiB") / 1024d;
+            : ramWeights + buffers + kv * (1 - fraction) + Math.Min(weights, 2.0) + Arguments.PromptCacheMiB(p) / 1024d;
         double availableVram = gpu ? Math.Max(0, g?.AvailableGiB ?? 0) : 0;
         double availableRam = Math.Max(0, h.AvailableRamGiB);
         double vBudget = gpu ? Math.Max(0, availableVram - policy.VramReserveGiB) : 0;

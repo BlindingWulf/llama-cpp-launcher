@@ -306,6 +306,11 @@ public sealed class ConfigStore
         var o = JsonNode.Parse(File.ReadAllText(path))?.AsObject() ?? throw new InvalidDataException("Invalid legacy JSON");
         if (o.I("SchemaVersion") != 3 || o["Models"] is not JsonArray models)
             throw new InvalidDataException("Expected Qwen launcher schema 3");
+        // Into a set-up launcher the profiles are added; its own models, engines, network settings and key stay. The
+        // settings before the import are kept in a file of their own, since .bak is replaced by the next save.
+        bool merge = File.Exists(FilePath) || Value.Models.Count > 0;
+        if (File.Exists(FilePath))
+            File.Copy(FilePath, System.IO.Path.Combine(Root, "settings.before-import-" + DateTime.UtcNow.Ticks + ".json"));
         var next = new Settings { Lan = o.B("LanAccess"), Port = o.I("Port", 8080), ApiKey = o.S("ApiKey"), ActiveId = o.S("ActiveModelId"), WelcomeDone = true, ModelsDirectory = System.IO.Path.GetDirectoryName(path)!, LegacyCommon = System.IO.Path.Combine(System.IO.Path.GetDirectoryName(path)!, "Qwen3.8-Common.ps1"), LegacyDesktop = o.S("QwenDesktop"), LegacySettings = o.S("QwenSettings") };
         foreach (var entry in models.OfType<JsonObject>())
         {
@@ -329,11 +334,35 @@ public sealed class ConfigStore
             next.Models.Add(new Profile { Id = entry.S("Id"), Name = entry.S("DisplayName"), Path = entry.S("Model"), Alias = entry.S("ModelAlias"), Legacy = true, Options = opts, KnownGood = (entry["OptimizedDefaults"] as JsonObject)?.Clone(), Acceleration = opts.B("MtpEnabled") ? "On" : "Off", MemorySafety = "Off" });
         }
         File.Copy(path, System.IO.Path.Combine(Root, "legacy-import-" + DateTime.UtcNow.Ticks + ".json"));
+        if (merge)
+        {
+            foreach (var p in next.Models)
+            {
+                int at = Value.Models.FindIndex(x => x.Id == p.Id || x.Path.Equals(p.Path, StringComparison.OrdinalIgnoreCase));
+                if (at < 0)
+                    Value.Models.Add(p);
+                else
+                {
+                    if (Value.ActiveId == Value.Models[at].Id)
+                        Value.ActiveId = p.Id;
+                    Value.Models[at] = p;
+                }
+            }
+            if (next.Models.Any(p => p.Id == next.ActiveId))
+                Value.ActiveId = next.ActiveId;
+            Value.WelcomeDone = true;
+            Value.LegacyCommon = next.LegacyCommon;
+            Value.LegacyDesktop = next.LegacyDesktop;
+            Value.LegacySettings = next.LegacySettings;
+            next = Value;
+        }
+        if (next.ApiKey.Length == 0)
+            next.ApiKey = Settings.NewKey();
         var active = next.Models.FirstOrDefault(p => p.Id == next.ActiveId);
         if (active != null)
             next.QwenSyncSignature = Integration.Fingerprint(next, active);
         Value = next;
         Save();
-        Notice = "Imported existing Qwen profiles. Original settings and Qwen Code data were preserved.";
+        Notice = "Imported existing Qwen profiles" + (merge ? " next to your current models" : "") + ". Original settings and Qwen Code data were preserved.";
     }
 }

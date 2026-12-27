@@ -25,6 +25,9 @@ public sealed record EngineUpdateProgress(string Stage, string AssetName = "",
 public sealed class EngineState
 {
     public string Current { get; set; } = ""; public string Previous { get; set; } = "";
+    // The bundled build this state was last compared with, so a newer bundled engine is adopted once and a later
+    // roll back to an older one is respected.
+    public int BundledSeen { get; set; }
 }
 public sealed class EngineManager
 {
@@ -35,9 +38,20 @@ public sealed class EngineManager
     static readonly HttpClient Http = CreateHttpClient();
     const string ApiRoot = "https://api.github.com/repos/ggml-org/llama.cpp";
     string StatePath => Path.Combine(dataRoot, "engine-state.json");
-    public string Root => string.IsNullOrEmpty(state.Current) ? Path.Combine(appRoot, "runtime", "bundled") : state.Current;
+    string BundledRoot => Path.Combine(appRoot, "runtime", "bundled");
+    public string Root => string.IsNullOrEmpty(state.Current) ? BundledRoot : state.Current;
     public string ExperimentalRoot => Path.Combine(appRoot, "runtime", "experimental", "turboquant-cuda-b10726");
-    public bool CanRollback => !string.IsNullOrEmpty(state.Previous);
+    public bool CanRollback => !string.IsNullOrEmpty(state.Previous) && Directory.Exists(state.Previous);
+    // The llama.cpp build this launcher ships, from the dependencies.lock.json it was built with.
+    public static readonly int BundledBuild = ReadBundledBuild();
+    static int ReadBundledBuild()
+    {
+        using var stream = typeof(EngineManager).Assembly.GetManifestResourceStream("dependencies.lock.json");
+        if (stream == null)
+            return 0;
+        using var doc = JsonDocument.Parse(stream);
+        return TryBuildNumber(doc.RootElement.GetProperty("engineBuild").GetString() ?? "", out int build) ? build : 0;
+    }
     public EngineManager(string appRoot, string dataRoot)
     {
         this.appRoot = appRoot;
@@ -46,10 +60,47 @@ public sealed class EngineManager
             try
             {
                 state = JsonSerializer.Deserialize<EngineState>(File.ReadAllText(StatePath)) ?? new();
-                if (!Directory.Exists(state.Current))
-                    state = new();
+                if (state.Current.Length > 0 && !Directory.Exists(state.Current))
+                    state = new() { BundledSeen = state.BundledSeen };
             }
             catch { state = new(); }
+    }
+    // An engine from the Updates button stays in the data folder when the launcher itself is updated. Once per bundled
+    // build, compare the two and return to the bundled engine if it is newer, or if the installed one no longer runs.
+    public async Task<bool> PreferNewerBundled()
+    {
+        if (state.BundledSeen == BundledBuild || BundledBuild == 0)
+            return false;
+        string old = state.Current;
+        bool replace = false;
+        if (old.Length > 0 && !SameFolder(old, BundledRoot) && File.Exists(Path.Combine(BundledRoot, "cpu", "llama-server.exe")))
+            try { replace = TryBuildNumber(await Run(Path.Combine(old, "cpu", "llama-server.exe"), "--version"), out int build) && build < BundledBuild; }
+            catch { replace = true; }
+        Save(replace ? new() { Previous = old, BundledSeen = BundledBuild }
+            : new() { Current = old, Previous = state.Previous, BundledSeen = BundledBuild });
+        return replace;
+    }
+    static bool SameFolder(string a, string b) => a.Length > 0 && b.Length > 0
+        && Path.TrimEndingDirectorySeparator(Path.GetFullPath(a)).Equals(Path.TrimEndingDirectorySeparator(Path.GetFullPath(b)), StringComparison.OrdinalIgnoreCase);
+    // Each update is a full set of runtimes. Only the engine in use and the one to roll back to are kept. A folder is
+    // renamed before it is deleted, which fails while a server still runs from it, so none is ever half deleted.
+    void RemoveSupersededEngines()
+    {
+        string engines = Path.Combine(dataRoot, "engines");
+        if (!Directory.Exists(engines))
+            return;
+        foreach (var dir in new DirectoryInfo(engines).GetDirectories())
+        {
+            if ((dir.Attributes & FileAttributes.ReparsePoint) != 0 || SameFolder(dir.FullName, state.Current) || SameFolder(dir.FullName, state.Previous))
+                continue;
+            try
+            {
+                if (!dir.Name.EndsWith(".removing", StringComparison.Ordinal))
+                    dir.MoveTo(dir.FullName + ".removing");
+                dir.Delete(true);
+            }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) { } // in use: the next update tries again
+        }
     }
     // Resolves a custom engine ID ("Custom: <name>") to its folder; set by the window from the settings.
     public Func<string, string?>? CustomFolder { get; set; }
@@ -163,8 +214,11 @@ public sealed class EngineManager
     {
         if (preference != "Auto")
         {
-            await Inspect(preference, profile);
-            return preference;
+            // A backend without its device (no NVIDIA driver, or a custom build made for another backend) would only fail
+            // at start with "invalid device", so it falls through to detection.
+            string devices = (await Inspect(preference, profile)).Devices;
+            if (preference == "CPU" || (preference == "CUDA" ? devices.Contains("CUDA0") : HasGpuDevice(devices)))
+                return preference;
         }
         if (h.Gpus.Any(g => g.Vendor == "NVIDIA"))
             try
@@ -176,13 +230,19 @@ public sealed class EngineManager
         if (h.Gpus.Count > 0)
             try
             {
-                if ((await Run(Executable("Vulkan", profile), "--list-devices")).Contains("Vulkan"))
+                // A custom build may be for ROCm, SYCL or OpenVINO. "Vulkan" stands for any of them: it leaves the
+                // device choice to the engine and keeps the GPU layers.
+                string devices = await Run(Executable("Vulkan", profile), "--list-devices");
+                if (CustomEngine.IsCustom(profile?.RuntimeId) ? HasGpuDevice(devices) : devices.Contains("Vulkan"))
                     return "Vulkan";
             }
             catch { }
         await Run(Executable("CPU", profile), "--version");
         return "CPU";
     }
+    // --list-devices prints "  ROCm0: AMD Radeon ... (16368 MiB, 16000 MiB free)". BLAS is listed too but is the CPU.
+    public static bool HasGpuDevice(string devices) =>
+        Regex.IsMatch(devices, @"^[ \t]+(?!BLAS\b)\S+: .+\(\d+ MiB, \d+ MiB free\)", RegexOptions.Multiline);
     void Save(EngineState next)
     {
         var tmp = StatePath + ".tmp";
@@ -247,13 +307,17 @@ public sealed class EngineManager
             Save(new()
             {
                 Current = dest,
-                Previous = Root
+                Previous = Root,
+                BundledSeen = BundledBuild
             });
         }
         catch
-        { // Staged files remain isolated for inspection; the active pointer is never touched on failure.
+        { // The active pointer is never touched on failure; only the failed copy is removed.
+            try { Directory.Delete(dest, true); }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) { }
             throw;
         }
+        RemoveSupersededEngines();
     }
     public async Task Rollback(string backend)
     {
@@ -263,7 +327,8 @@ public sealed class EngineManager
         Save(new()
         {
             Current = state.Previous,
-            Previous = Root
+            Previous = Root,
+            BundledSeen = BundledBuild
         });
     }
     static HttpClient CreateHttpClient()

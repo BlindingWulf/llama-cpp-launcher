@@ -24,6 +24,9 @@ public static class Arguments
         };
     }
 
+    // The prompt cache limit an ordinary profile starts with: at least one agent prefix (see --cache-ram below).
+    public static int PromptCacheMiB(Profile p) => p.Legacy ? p.Options.I("PromptCacheMiB") : Math.Max(2048, p.Options.I("PromptCacheMiB", 2048));
+
     public static bool MtpActive(Profile p, ModelInfo m) => p.Acceleration switch
     {
         "On" or "Force MTP (Experimental)" => true,
@@ -90,6 +93,9 @@ public static class Arguments
         // still prevents the mmap-backed expert store from exhausting RAM.
         if (m.UsesValidatedFlashNextPreset && capabilities.HasFlag("--cache-ram"))
             Add("--cache-ram", Math.Clamp(Math.Max(2048, o.I("PromptCacheMiB", 2048)), 2048, 4096));
+        // llama-server's own limit is 8 GiB, which the memory estimate would not count.
+        else if (!p.Legacy && capabilities.HasFlag("--cache-ram"))
+            Add("--cache-ram", PromptCacheMiB(p));
         Add("--flash-attn", o.B("FlashAttention") ? "on" : "off");
         var cache = EffectiveCache(p, m);
         if (cache.TurboQuant)

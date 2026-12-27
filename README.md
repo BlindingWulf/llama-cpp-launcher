@@ -32,7 +32,7 @@ On first launch the app asks which engine should run your models and recommends 
 | **llama.cpp · NVIDIA (CUDA)** | NVIDIA GeForce and RTX cards. The fastest choice for NVIDIA. |
 | **llama.cpp · Any graphics card (Vulkan)** | AMD, Intel and NVIDIA cards. |
 | **llama.cpp · Processor only (CPU)** | PCs without a usable graphics card. Slowest, but it works everywhere. |
-| **Basalt** | **NVIDIA RTX 50-series (Blackwell) cards only**, such as the RTX 5070, 5080 and 5090. Runs Qwen3.8 Flash-Next and Qwen4 from a converted `.basalt` pack. [Installed separately](https://github.com/jesdga95/basalt). |
+| **Basalt** | **NVIDIA RTX 50-series (Blackwell) cards only**, such as the RTX 5070, 5080 and 5090. Runs a model from its `.basalt` pack: Qwen3.8 Flash-Next, Qwen4 and every other model your Basalt release supports. Works with Basalt 0.11, including packs split into parts. [Installed separately](https://github.com/jesdga95/basalt). |
 | **PolyStrata** | Experimental engine for large mixture-of-experts models such as Qwen3.8 Flash-Next. [Installed separately](https://github.com/VecSzn/PolyStrata). |
 | **Custom engine** | Your own llama.cpp build: any folder that contains `llama-server.exe`. |
 
@@ -40,7 +40,7 @@ The three llama.cpp options are built in, so there's nothing else to install. Yo
 
 ## Run a model
 
-1. On the **Model** page, click **Add model…** and pick a `.gguf` file, or drag one onto the window. The file stays where it is. Need a model? Browse [GGUF models on Hugging Face](https://huggingface.co/models?library=gguf&sort=trending).
+1. On the **Model** page, click **Add model…** and pick a `.gguf` file (or a `.basalt` pack, for Basalt), or drag one onto the window. The file stays where it is. Need a model? Browse [GGUF models on Hugging Face](https://huggingface.co/models?library=gguf&sort=trending).
 2. Check **Memory fit**. The bars show how much graphics memory (VRAM) and RAM the model needs against what's free. If it won't fit, lower the context or use **Auto Optimize**.
 3. Click **Start**. The status at the top changes to **Running**.
 
