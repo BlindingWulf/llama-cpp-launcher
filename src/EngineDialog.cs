@@ -96,7 +96,7 @@ public sealed class EngineDialog : Form
             Option("Vulkan", "llama.cpp · Any graphics card (Vulkan)", "Works with AMD, Intel and NVIDIA graphics cards.", !nvidia && anyGpu ? "Recommended" : "");
             Option("CPU", "llama.cpp · Processor only (CPU)", "No graphics card needed. The slowest option, but it works on every PC.", !anyGpu ? "Recommended" : "");
         }
-        Option("Basalt", "Basalt · NVIDIA RTX 50-series", "Only for NVIDIA Blackwell cards (RTX 5050 to 5090). Runs Qwen3.8 Flash-Next and Qwen4 from a converted .basalt pack. Installed separately.",
+        Option("Basalt", "Basalt · NVIDIA RTX 50-series", "Only for NVIDIA Blackwell cards (RTX 5050 to 5090). Runs Qwen3.8, Qwen4, DeepSeek V4.1, Gemma 4 and other supported models from .basalt packs. Installed separately.",
             blackwell ? "RTX 50-series found" : "RTX 50-series only", blackwell ? Tone.Positive : Tone.Caution);
         Option("PolyStrata", "PolyStrata · large MoE models", "Experimental engine for big mixture-of-experts models such as Qwen3.8 Flash-Next. Installed separately.", "Experimental", Tone.Neutral);
         Option("Custom", "Custom engine", "Use your own llama.cpp build: any folder that contains llama-server.exe.");

@@ -92,48 +92,93 @@ public static class Basalt
     public static bool ModelLoaded(JsonElement entry) => entry.TryGetProperty("status", out var status)
         && status.ValueKind == JsonValueKind.Object && status.TryGetProperty("value", out var state)
         && state.ValueKind == JsonValueKind.String && state.GetString() == "loaded";
-    public static string? Problem(string root, string pack, ModelInfo? model)
+    static readonly System.Collections.Concurrent.ConcurrentDictionary<string, (DateTime Written, string Text)> sources = new();
+    // A text file of the install, kept until it changes: the window asks on every estimate refresh.
+    static string Source(string root, params string[] relative)
     {
-        if (model == null || !model.Architecture.Equals("qwen4exp", StringComparison.OrdinalIgnoreCase))
-            return "Basalt is available for Qwen3.8 Flash-Next and Qwen4 profiles.";
-        if (!File.Exists(Python(root)) || !File.Exists(Engine(root)) || !File.Exists(Path.Combine(root, "serve", "server.py")))
-            return "Choose an installed Basalt folder with its Python environment under Advanced.";
-        if (!File.Exists(pack)) return "Choose a converted .basalt pack for this model under Advanced.";
+        string path = Path.Combine(relative.Prepend(root).ToArray());
         try
         {
-            using var stream = File.OpenRead(pack);
-            using var reader = new BinaryReader(stream, Encoding.ASCII);
-            if (Encoding.ASCII.GetString(reader.ReadBytes(8)) != "BASALTMF" || reader.ReadUInt32() != 2)
-                return "The selected file is not a Basalt model pack.";
-            uint count = reader.ReadUInt32();
-            ulong total = reader.ReadUInt64();
-            if (count > 511 || total != (ulong)stream.Length) return "The Basalt pack is incomplete or has an invalid header.";
-            stream.Position = 64;
-            var sections = new HashSet<string>(StringComparer.Ordinal);
-            for (uint i = 0; i < count; i++)
-            {
-                string name = Encoding.ASCII.GetString(reader.ReadBytes(64)).TrimEnd('\0');
-                ulong offset = reader.ReadUInt64(), size = reader.ReadUInt64();
-                if (offset > total || size > total - offset) return "The Basalt pack has an invalid section.";
-                sections.Add(name);
-                stream.Position += 48;
-            }
-            if (!sections.Contains("vision/mmproj")) return "The Basalt pack has no image projector. Convert it with --mmproj.";
-            if (!new[] { "mtp/dense", "mtp/dense.index", "mtp/experts" }.All(sections.Contains))
-                return "The Basalt pack has no complete MTP drafter. Convert it with --mtp-source.";
+            var written = File.GetLastWriteTimeUtc(path);
+            if (sources.TryGetValue(path, out var known) && known.Written == written) return known.Text;
+            string text = File.ReadAllText(path);
+            sources[path] = (written, text);
+            return text;
         }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or ArgumentException) { return ""; }
+    }
+    // Whether this install runs an architecture: its server refuses one that serve/models/__init__.py does not name, so
+    // that list is read instead of kept here, and a model family a later Basalt adds works without a launcher update.
+    public static bool Supports(string root, string architecture)
+    {
+        if (string.IsNullOrWhiteSpace(architecture)) return false;
+        string registry = Source(root, "serve", "models", "__init__.py");
+        return registry.Length == 0 ? architecture.Equals("qwen4exp", StringComparison.OrdinalIgnoreCase)
+            : registry.Contains("\"" + architecture + "\"", StringComparison.Ordinal);
+    }
+    // Basalt 0.8 moved its flags into this table and, in the same release, began to read version 3 packs and dropped
+    // the q4_0 KV format.
+    static bool HasFlagTable(string root) => Source(root, "data", "flags.toml").Length > 0;
+    public static string? InstallProblem(string root) =>
+        !File.Exists(Python(root)) || !File.Exists(Engine(root)) || !File.Exists(Path.Combine(root, "serve", "server.py"))
+            ? "Choose an installed Basalt folder with its Python environment on the Engines page." : null;
+    public static string? Problem(string root, string pack, ModelInfo? model)
+    {
+        if (model == null) return "Select a model first.";
+        if (InstallProblem(root) is string install) return install;
+        if (!Supports(root, model.Architecture))
+            return $"The installed Basalt does not run the {model.Architecture} architecture. Update Basalt, or use another engine for this model.";
+        if (!File.Exists(pack)) return "Choose a converted .basalt pack for this model on the Model page.";
+        try
+        {
+            var header = BasaltPack.Read(pack);
+            if (header.Version >= 3 && !HasFlagTable(root))
+                return "This Basalt pack needs Basalt 0.8 or newer. Update Basalt.";
+        }
+        catch (InvalidDataException ex) { return ex.Message; }
         catch (IOException ex) { return "Cannot read Basalt pack: " + ex.Message; }
         catch (UnauthorizedAccessException ex) { return "Cannot read Basalt pack: " + ex.Message; }
         return null;
     }
+    // The KV formats each architecture takes (Basalt 0.11, docs/configuration/engine: "kv"), preferred first for F16. Basalt
+    // refuses to start with another model's format. An architecture that is not listed gets no --kv and so its own default.
+    static readonly Dictionary<string, string[]> KvFormats = new(StringComparer.OrdinalIgnoreCase)
+    {
+        ["qwen4exp"] = new[] { "fp16", "int8", "k8v4", "nvfp4" },
+        ["qwen35"] = new[] { "fp16", "int8", "nvfp4" },
+        ["qwen35moe"] = new[] { "fp16", "int8", "nvfp4" },
+        ["deepseek41"] = new[] { "fp16", "fp8" },
+        ["hy4flash"] = new[] { "fp16", "fp8" },
+        ["hy_v4_flash"] = new[] { "fp16", "fp8" },
+        ["inkling2"] = new[] { "fp16", "int8", "fp8", "nvfp4" },
+        ["ernie55"] = new[] { "fp16", "fp8" },
+        ["gemma4"] = new[] { "fp16", "fp8" },
+        ["mistral5"] = new[] { "fp8", "int8" },
+        ["museglimmer"] = new[] { "fp16", "int8", "fp8", "nvfp4" }
+    };
+    // The launcher's K/V choice as this model's nearest format: the exact one, else the smallest that is at least as
+    // precise, else the model's most precise.
+    public static string? KvFor(string root, string architecture, string cacheK, string cacheV)
+    {
+        bool f16 = cacheK.Equals("F16", StringComparison.OrdinalIgnoreCase) || cacheV.Equals("F16", StringComparison.OrdinalIgnoreCase);
+        string wanted = f16 ? "fp16" : PolyStrata.KvFor(cacheK, cacheV).Kv;
+        if (!HasFlagTable(root) && architecture.Equals("qwen4exp", StringComparison.OrdinalIgnoreCase))
+            return wanted;
+        if (!KvFormats.TryGetValue(architecture, out var formats)) return null;
+        if (wanted == "q4_0") wanted = "nvfp4";
+        if (formats.Contains(wanted)) return wanted;
+        static int Rank(string kv) => kv switch { "fp16" => 3, "int8" or "fp8" => 2, "k8v4" => 1, _ => 0 };
+        return formats.LastOrDefault(kv => Rank(kv) >= Rank(wanted)) ?? formats[0];
+    }
+    // These models read one sequence at a time and refuse a slot count.
+    static bool OneSlot(string architecture) => architecture is "ernie55" or "glm5next" or "glm5-next" or "mistral5";
     // Basalt 0.5+ serves qwen4exp packs (Flash-Next, Qwen4) from an elastic KV pool: its server sets their slot count
     // with --max-running and refuses --parallel above 1, while 0.3.x servers only know --parallel. Read from the install's
-    // own server source, as llama-server's flags are read from what it advertises.
+    // own server source or flag table, as llama-server's flags are read from what it advertises.
     public static bool SlotsFromKvPool(string root)
     {
-        try { return File.ReadAllText(Path.Combine(root, "serve", "config.py")).Contains("\"--max-running\"", StringComparison.Ordinal); }
-        catch (IOException) { return false; }
-        catch (UnauthorizedAccessException) { return false; }
+        return Source(root, "serve", "config.py").Contains("\"--max-running\"", StringComparison.Ordinal)
+            || Source(root, "data", "flags.toml").Contains("max-running.flag", StringComparison.Ordinal);
     }
 
     // Basalt reads the n-gram (PLE) table by row from the pack on the SSD unless told to lock it in RAM. A table that is
@@ -147,15 +192,18 @@ public static class Basalt
 
     public static List<string> Arguments(Settings s, Profile p, ModelInfo? model = null, double ramGiB = 0)
     {
-        string k = p.Options.S("CacheK", "Q8_0"), v = p.Options.S("CacheV", "Q8_0");
-        string kv = k.Equals("F16", StringComparison.OrdinalIgnoreCase) || v.Equals("F16", StringComparison.OrdinalIgnoreCase)
-            ? "fp16" : PolyStrata.KvFor(k, v).Kv;
-        string slots = Math.Clamp(p.Options.I("PolyParallelSlots", 1), 1, 8).ToString(CultureInfo.InvariantCulture);
+        string architecture = model?.Architecture ?? "qwen4exp";
+        bool flashNextFamily = architecture.Equals("qwen4exp", StringComparison.OrdinalIgnoreCase);
+        BasaltPack? pack = null;
+        try { pack = BasaltPack.Read(p.BasaltPack); }
+        catch (Exception ex) when (ex is IOException or InvalidDataException or UnauthorizedAccessException or ArgumentException) { } // Problem() reports it
+        int slots = OneSlot(architecture) ? 1 : Math.Clamp(p.Options.I("PolyParallelSlots", 1), 1, 8);
         var args = new List<string> { "-m", "serve.server", "--engine-bin", Engine(s.BasaltRoot), "--model", p.BasaltPack,
             "--alias", p.Alias, "--host", "127.0.0.1", "--port", s.Port.ToString(CultureInfo.InvariantCulture),
-            "--api-key", s.ApiKey, "--gpu", "0", "--vision", "dynamic", "--max-context",
-            p.Options.I("ContextSize").ToString(CultureInfo.InvariantCulture), "--kv", kv, "--spec", "8",
-            SlotsFromKvPool(s.BasaltRoot) ? "--max-running" : "--parallel", slots,
+            "--api-key", s.ApiKey, "--gpu", "0",
+            // Basalt refuses to start with image input on for a pack that has no image encoder.
+            "--vision", pack?.HasVision(model) == false ? "off" : "dynamic", "--max-context",
+            p.Options.I("ContextSize").ToString(CultureInfo.InvariantCulture),
             // Agents such as Qwen Code send a large prompt (about 45k tokens) and ask for max_tokens up to the whole
             // window; Basalt refuses a request whose prompt plus max_tokens exceeds the context unless it may shorten
             // max_tokens to the room left.
@@ -171,6 +219,17 @@ public static class Basalt
             // them and Basalt's elastic KV room (PolyStrata needs a raised reserve on such a card too). Decode speed was
             // unchanged in a Flash-Next run with it.
             "--vram-reserve-mib", VramReserveMib.ToString(CultureInfo.InvariantCulture) };
+        if (KvFor(s.BasaltRoot, architecture, p.Options.S("CacheK", "Q8_0"), p.Options.S("CacheV", "Q8_0")) is string kv)
+            args.AddRange(new[] { "--kv", kv });
+        // Other families choose their own window from the pack's drafter (4 to 16); a fixed 8 would narrow or widen it.
+        if (flashNextFamily && pack?.HasDrafter != false)
+            args.AddRange(new[] { "--spec", "8" });
+        if (flashNextFamily || slots > 1)
+            args.AddRange(new[] { SlotsFromKvPool(s.BasaltRoot) ? "--max-running" : "--parallel", slots.ToString(CultureInfo.InvariantCulture) });
+        // Basalt fills the free RAM with experts up to a 2 GiB reserve and stops requests when other programs push free
+        // RAM below it. A Custom memory policy states how much to keep free, so that amount is held instead.
+        if (p.MemorySafety == "Custom" && p.CustomRamReserveGiB > 0)
+            args.AddRange(new[] { "--ram-reserve-mib", ((long)Math.Round(p.CustomRamReserveGiB * 1024)).ToString(CultureInfo.InvariantCulture) });
         if (PleInRam(model, ramGiB)) args.AddRange(new[] { "--ple-io", "ram" });
         return args;
     }

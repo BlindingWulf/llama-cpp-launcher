@@ -159,7 +159,7 @@ public static class GgufInspector
         using var r = new BinaryReader(stream);
         uint magic = r.ReadUInt32();
         if (magic == BasaltMagic)
-            return InspectBasaltPack(path, stream, r);
+            return InspectBasaltPack(path);
         if (magic != 0x46554747)
             throw new InvalidDataException("Not a GGUF model");
         var info = new ModelInfo { Bytes = stream.Length, Version = r.ReadUInt32() };
@@ -262,34 +262,15 @@ public static class GgufInspector
     // A Basalt profile can name its .basalt pack as the model file, so the source GGUF can be deleted after
     // conversion. The pack's "meta" section keeps the source's GGUF metadata (gguf_kv) and tensor table, which
     // give the same details the GGUF header would. The pack's own MTP sections count as MTP evidence.
-    static ModelInfo InspectBasaltPack(string path, FileStream stream, BinaryReader r)
+    static ModelInfo InspectBasaltPack(string path)
     {
-        stream.Position = 0;
-        if (Encoding.ASCII.GetString(r.ReadBytes(8)) != "BASALTMF" || r.ReadUInt32() != 2)
-            throw new InvalidDataException("Not a GGUF model or a Basalt v2 pack");
-        uint count = r.ReadUInt32();
-        ulong total = r.ReadUInt64();
-        if (count > 511 || total != (ulong)stream.Length)
-            throw new InvalidDataException("The Basalt pack is incomplete or has an invalid header.");
-        stream.Position = 64;
-        var sections = new Dictionary<string, (ulong Offset, ulong Size)>(StringComparer.Ordinal);
-        for (uint i = 0; i < count; i++)
-        {
-            string name = Encoding.ASCII.GetString(r.ReadBytes(64)).TrimEnd('\0');
-            ulong offset = r.ReadUInt64(), size = r.ReadUInt64();
-            stream.Position += 48;
-            if (offset > total || size > total - offset)
-                throw new InvalidDataException("The Basalt pack has an invalid section.");
-            sections[name] = (offset, size);
-        }
-        if (!sections.TryGetValue("meta", out var meta) || meta.Size > 256UL * 1024 * 1024)
-            throw new InvalidDataException("The Basalt pack has no readable metadata section.");
-        stream.Position = (long)meta.Offset;
-        using var doc = System.Text.Json.JsonDocument.Parse(r.ReadBytes((int)meta.Size));
+        var pack = BasaltPack.Read(path);
+        var sections = pack.Sections;
+        using var doc = System.Text.Json.JsonDocument.Parse(pack.ReadSection("meta", 256L * 1024 * 1024));
         var root = doc.RootElement;
         if (!root.TryGetProperty("gguf_kv", out var kv) || kv.ValueKind != System.Text.Json.JsonValueKind.Object)
             throw new InvalidDataException("The Basalt pack's metadata has no GGUF keys.");
-        var info = new ModelInfo { Bytes = stream.Length, Version = 3 };
+        var info = new ModelInfo { Bytes = pack.Bytes, Version = 3 };
         foreach (var item in kv.EnumerateObject())
         {
             // The pack is one file: the source's split keys no longer describe it.

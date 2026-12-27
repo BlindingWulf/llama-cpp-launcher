@@ -6,6 +6,29 @@ using System.Net.Http.Headers;
 namespace LlamaLauncher;
 public static class SelfTests
 {
+    static byte[] PackMeta(string architecture) => Encoding.UTF8.GetBytes(
+        "{\"name\":\"fixture\",\"gguf_kv\":{\"general.architecture\":\"" + architecture + "\",\"" + architecture + ".context_length\":262144},\"tensors\":{}}");
+    // Writes a .basalt file in Basalt's layout (tools/model_file.py), with later parts beside it when given.
+    static void WriteBasaltPack(string path, uint version, int part, (string Name, byte[] Data)[][] later, params (string Name, byte[] Data)[] sections)
+    {
+        byte[] id = later.Length > 0 || part > 0 ? Enumerable.Repeat((byte)7, 32).ToArray() : new byte[32];
+        for (int i = 0; i < later.Length; i++)
+            WriteBasaltPack(path.Replace("-01.", $"-{i + 2:00}."), version, i + 1, Array.Empty<(string, byte[])[]>(), later[i]);
+        const int align = 2 << 20;
+        static long End((string Name, byte[] Data)[] s) => align * (long)s.Length + (s.Length > 0 ? s[^1].Data.Length : 0);
+        var table = sections.Select((s, i) => (s.Name, Part: part, Offset: align * (long)(i + 1), s.Data.Length))
+            .Concat(later.SelectMany((p, k) => p.Select((s, i) => (s.Name, Part: k + 1, Offset: align * (long)(i + 1), s.Data.Length)))).ToList();
+        using var writer = new BinaryWriter(File.Create(path));
+        writer.Write(Encoding.ASCII.GetBytes("BASALTMF")); writer.Write(version); writer.Write((uint)table.Count); writer.Write((ulong)End(sections));
+        writer.Write((byte)part); writer.Write((byte)later.Length); writer.Write(new byte[6]); writer.Write(id);
+        foreach (var e in table)
+        {
+            byte[] name = new byte[64]; Encoding.ASCII.GetBytes(e.Name).CopyTo(name, 0);
+            writer.Write(name); writer.Write((ulong)e.Offset); writer.Write((ulong)e.Length); writer.Write(new byte[32]); writer.Write((byte)e.Part); writer.Write(new byte[15]);
+        }
+        foreach (var p in later) { writer.Write((ulong)End(p)); writer.Write(id); }
+        for (int i = 0; i < sections.Length; i++) { writer.BaseStream.Position = align * (long)(i + 1); writer.Write(sections[i].Data); }
+    }
     public static int Dropdowns(string output)
     {
         Directory.CreateDirectory(output);
@@ -556,11 +579,54 @@ public static class SelfTests
                 && !Basalt.Arguments(basaltSettings, basaltProfile, qwen4Ple, 64).Contains("--ple-io")
                 && !Basalt.Arguments(basaltSettings, basaltProfile, new ModelInfo { Architecture = "qwen4exp" }, 94).Contains("--ple-io")
                 && !basaltArgs.Contains("--ple-io"));
-            string badBasaltPack = Path.Combine(root, "incomplete.basalt");
-            File.Copy(basaltPack, badBasaltPack);
-            using (var fs = new FileStream(badBasaltPack, FileMode.Open, FileAccess.Write))
-            { fs.Position = 64; fs.Write(System.Text.Encoding.ASCII.GetBytes("missing")); }
-            Check("Basalt rejects a pack missing its vision projector", Basalt.Problem(basaltRoot, badBasaltPack, new ModelInfo { Architecture = "qwen4exp" })?.Contains("projector") == true);
+            string textPack = Path.Combine(root, "text-only.basalt");
+            WriteBasaltPack(textPack, 2, 0, Array.Empty<(string, byte[])[]>(), ("meta", PackMeta("qwen4exp")));
+            var textProfile = new Profile { RuntimeId = Basalt.Runtime, BasaltPack = textPack, Alias = "text" };
+            var textArgs = Basalt.Arguments(basaltSettings, textProfile, GgufInspector.Inspect(textPack));
+            Check("A Basalt pack without an image encoder or drafter runs text-only without speculation instead of being refused",
+                Basalt.Problem(basaltRoot, textPack, GgufInspector.Inspect(textPack)) == null
+                && textArgs[textArgs.IndexOf("--vision") + 1] == "off" && !textArgs.Contains("--spec"));
+            string part1 = Path.Combine(root, "Big-01.basalt"), part2 = Path.Combine(root, "Big-02.basalt");
+            WriteBasaltPack(part1, 3, 0, new[] { new[] { ("meta", PackMeta("qwen4exp")), ("vision/mmproj", new byte[] { 1 }) } }, ("dense", new byte[] { 1, 2, 3 }));
+            var bigInfo = GgufInspector.Inspect(part1);
+            string? tooOld = Basalt.Problem(basaltRoot, part1, bigInfo);
+            // A Basalt 0.8+ install: its flag table, and the architectures its server names.
+            Directory.CreateDirectory(Path.Combine(basaltRoot, "data"));
+            Directory.CreateDirectory(Path.Combine(basaltRoot, "serve", "models"));
+            File.WriteAllText(Path.Combine(basaltRoot, "data", "flags.toml"), "[server]\nmax-running.flag = {value = \"N\"}\n");
+            File.WriteAllText(Path.Combine(basaltRoot, "serve", "models", "__init__.py"), "if arch == \"gemma4\":\nif arch in (\"qwen4exp\", \"qwen35\", None):\n");
+            Check("A Basalt pack in parts is read through part 1, counted once, and needs Basalt 0.8",
+                tooOld?.Contains("0.8") == true && Basalt.Problem(basaltRoot, part1, bigInfo) == null
+                && bigInfo.Architecture == "qwen4exp" && bigInfo.Bytes == new FileInfo(part1).Length + new FileInfo(part2).Length
+                && BasaltPack.Read(part1).HasVision(bigInfo));
+            string? secondPart = Basalt.Problem(basaltRoot, part2, bigInfo);
+            File.Move(part2, part2 + ".away");
+            string? missingPart = Basalt.Problem(basaltRoot, part1, bigInfo);
+            File.Copy(textPack, part2);
+            string? foreignPart = Basalt.Problem(basaltRoot, part1, bigInfo);
+            File.WriteAllBytes(Path.Combine(root, "cut.basalt"), File.ReadAllBytes(textPack)[..100]);
+            string? cutPack = Basalt.Problem(basaltRoot, Path.Combine(root, "cut.basalt"), bigInfo);
+            Check("Basalt pack problems name the wrong, missing, foreign or truncated file",
+                secondPart?.Contains("-01.basalt") == true && missingPart?.Contains("Big-02.basalt") == true
+                && foreignPart?.Contains("Big-02.basalt") == true && cutPack?.Contains("incomplete") == true);
+            Check("Basalt runs every architecture the installed release names, and no other",
+                Basalt.Supports(basaltRoot, "gemma4") && Basalt.Supports(basaltRoot, "qwen35") && !Basalt.Supports(basaltRoot, "llama")
+                && Basalt.Problem(basaltRoot, textPack, new ModelInfo { Architecture = "deepseek41" })?.Contains("Update Basalt") == true);
+            Check("KV cache choices map to a format the model's Basalt engine accepts",
+                Basalt.KvFor(basaltRoot, "qwen4exp", "Q4_0", "Q4_0") == "nvfp4" && Basalt.KvFor(basaltRoot, "qwen4exp", "Q8_0", "Q4_0") == "k8v4"
+                && Basalt.KvFor(basaltRoot, "qwen35", "Q8_0", "Q4_0") == "int8" && Basalt.KvFor(basaltRoot, "qwen35", "F16", "F16") == "fp16"
+                && Basalt.KvFor(basaltRoot, "gemma4", "Q8_0", "Q8_0") == "fp8" && Basalt.KvFor(basaltRoot, "gemma4", "Q4_0", "Q4_0") == "fp8"
+                && Basalt.KvFor(basaltRoot, "mistral5", "F16", "F16") == "fp8" && Basalt.KvFor(basaltRoot, "glm5next", "Q8_0", "Q8_0") == null
+                && Basalt.KvFor(Path.Combine(root, "no-basalt"), "qwen4exp", "Q4_0", "Q4_0") == "q4_0");
+            var denseProfile = new Profile { RuntimeId = Basalt.Runtime, BasaltPack = basaltPack, Alias = "dense", MemorySafety = "Custom", CustomRamReserveGiB = 10 };
+            denseProfile.Options["PolyParallelSlots"] = 2;
+            var denseArgs = Basalt.Arguments(basaltSettings, denseProfile, new ModelInfo { Architecture = "qwen35" });
+            var oneSlotArgs = Basalt.Arguments(basaltSettings, denseProfile, new ModelInfo { Architecture = "ernie55" });
+            Check("Other Basalt models keep their drafter's own window, take slots only when they have them, and hold a Custom RAM reserve",
+                !denseArgs.Contains("--spec") && denseArgs[denseArgs.IndexOf("--max-running") + 1] == "2" && !oneSlotArgs.Contains("--max-running")
+                && denseArgs[denseArgs.IndexOf("--ram-reserve-mib") + 1] == "10240" && !basaltArgs.Contains("--ram-reserve-mib"));
+            Directory.Delete(Path.Combine(basaltRoot, "data"), true);
+            Directory.Delete(Path.Combine(basaltRoot, "serve", "models"), true);
             polyStore.Value.Models.Add(basaltProfile);
             polyStore.Value.BasaltRoot = basaltRoot;
             polyStore.Save();

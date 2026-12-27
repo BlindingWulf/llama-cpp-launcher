@@ -253,7 +253,7 @@ public sealed class MainForm : Form
             }
         };
         DragEnter += (_, e) => { if (e.Data?.GetDataPresent(DataFormats.FileDrop) == true) e.Effect = DragDropEffects.Copy; };
-        DragDrop += async (_, e) => { if (e.Data?.GetData(DataFormats.FileDrop) is string[] paths) await Run(async () => { tabs.SelectedTab = modelPage; foreach (var path in paths.Where(x => x.EndsWith(".gguf", StringComparison.OrdinalIgnoreCase))) await AddModel(path); }); };
+        DragDrop += async (_, e) => { if (e.Data?.GetData(DataFormats.FileDrop) is string[] paths) await Run(async () => { tabs.SelectedTab = modelPage; foreach (var path in paths.Where(x => x.EndsWith(".gguf", StringComparison.OrdinalIgnoreCase) || BasaltPack.IsPackPath(x))) await AddModel(path); }); };
         if (!testMode)
             Shown += async (_, _) =>
             {
@@ -646,7 +646,7 @@ public sealed class MainForm : Form
         var emptyTitle = Label("No models yet");
         emptyTitle.Font = new Font("Segoe UI Semibold", 10.5f);
         Add(empty, emptyTitle);
-        Add(empty, Secondary("Click Add model… and pick a .gguf file, or drag one onto this window. The file stays where it is. Need a model? Hugging Face has thousands of GGUF models; start with one that fits your graphics memory."));
+        Add(empty, Secondary("Click Add model… and pick a .gguf file (or a .basalt pack for Basalt), or drag one onto this window. The file stays where it is. Need a model? Hugging Face has thousands of GGUF models; start with one that fits your graphics memory."));
         Add(empty, Flow(LinkButton("Find GGUF models on Hugging Face ↗", HuggingFaceGgufUrl)));
         emptyModels = empty;
         Add(modelCard, empty);
@@ -657,7 +657,7 @@ public sealed class MainForm : Form
         engineHint.Margin = new Padding(120, 0, 0, 4);
         Add(modelCard, engineHint);
         var chooseBasaltPack = Button("Choose…", () => { if (Selected == null) throw new InvalidOperationException("Select a model first."); using var d = new OpenFileDialog { Filter = "Basalt model pack|*.basalt", CheckFileExists = true }; if (d.ShowDialog(this) == DialogResult.OK) { basaltPack.Text = Selected.BasaltPack = d.FileName; store.Save(); notice.Text = "Basalt pack saved for this model."; RefreshEstimates(); } });
-        basaltPackRow = Row(modelCard, "Basalt pack", PathField(basaltPack, chooseBasaltPack), "Basalt runs a converted .basalt pack instead of the GGUF. Convert this model with Basalt's converter, including its image projector (--mmproj) and MTP drafter (--mtp-source). The pack is saved per model.", 120);
+        basaltPackRow = Row(modelCard, "Basalt pack", PathField(basaltPack, chooseBasaltPack), "Basalt runs a .basalt pack instead of the GGUF. Download a ready-made pack, or convert this model with Basalt's converter; include its image projector (--mmproj) to read images and its MTP drafter (--mtp-source) for more speed. For a pack in several files, choose the one that ends in -01. The pack is saved per model.", 120);
 
         // Two cards side by side at every window size: the layout never swaps between one and two columns.
         var grid = HRow(new Padding(0, 0, 0, 12));
@@ -758,7 +758,7 @@ public sealed class MainForm : Form
             Button("Roll back engine", async () => { if (runtime.Active || runtime.ExistingServer) throw new InvalidOperationException("Stop the server before rollback."); await engine.Rollback(backend); probe = await engine.Inspect(backend, Selected); version.Text = VersionText(); updateStatus.Text = "Previous engine restored."; })));
         Add(llamaCard, Secondary("Updates come from the official llama.cpp Windows builds on GitHub, and installing always takes a separate click. Files are SHA-256 checked and tested before they become active, and the previous engine stays available for rollback. Your models and settings are not changed."));
 
-        var basaltCard = Card(page, "Basalt", "A separate engine built for NVIDIA RTX 50-series (Blackwell) graphics cards, such as the RTX 5070, 5080 and 5090. It runs Qwen3.8 Flash-Next and Qwen4 from a converted .basalt model pack and does not run on older GPUs or other brands.", badge: Badge("RTX 50-series only", Tone.Caution));
+        var basaltCard = Card(page, "Basalt", "A separate engine built for NVIDIA RTX 50-series (Blackwell) graphics cards, such as the RTX 5070, 5080 and 5090. It runs the model families it supports (such as Qwen3.8, Qwen4, DeepSeek V4.1 and Gemma 4) from .basalt model packs and does not run on older GPUs or other brands.", badge: Badge("RTX 50-series only", Tone.Caution));
         basaltStatus.Font = new Font("Segoe UI Semibold", 9.5f);
         Add(basaltCard, basaltStatus);
         basaltRoot.AccessibleName = "Basalt folder";
@@ -770,7 +770,7 @@ public sealed class MainForm : Form
         basaltDownload.Visible = false;
         tips.SetToolTip(basaltDownload, "Opens the release on GitHub. The launcher never replaces Basalt's files itself, so a custom or hotfixed build is left exactly as it is. Stop the server before installing a new Basalt.");
         Add(basaltCard, Flow(basaltVersion, Button("Check for update", async () => await Run(CheckBasaltUpdate)), basaltDownload, getBasalt, LinkButton("How to convert a model ↗", EngineDialog.BasaltConvertUrl)));
-        Add(basaltCard, Secondary("To use it: install Basalt with its Python environment and CUDA 13 libraries, convert your Flash-Next GGUF to a .basalt pack, then on the Model page choose Basalt as the engine and pick the pack."));
+        Add(basaltCard, Secondary("To use it: install Basalt with its Python environment and CUDA 13 libraries, then add a .basalt pack with Add model… on the Model page. Ready-made packs are on Hugging Face; you can also convert a GGUF and pick the result as that model's Basalt pack."));
 
         var polyCard = Card(page, "PolyStrata", "An experimental engine for large mixture-of-experts models such as Qwen3.8 Flash-Next. It is installed separately and only runs the models it supports; others stay on llama.cpp.", badge: Badge("Experimental", Tone.Neutral));
         Add(polyCard, Flow(showPoly, Info("When enabled, PolyStrata appears in the Engine list on the Model page for the MoE models it supports. It serves the same API on the same port, bound to this PC only. Install it and run its setup for the model first; the launcher starts, checks and stops its server.")));
@@ -1215,7 +1215,7 @@ public sealed class MainForm : Form
                 break;
             case "Basalt":
                 store.Value.BasaltRoot = basaltRoot.Text = choice.Folder;
-                message = choice.Folder.Length == 0 ? "Basalt can be set up later on the Engines page." : "Basalt added. On the Model page, choose Basalt as a Flash-Next model's engine and pick its .basalt pack.";
+                message = choice.Folder.Length == 0 ? "Basalt can be set up later on the Engines page." : "Basalt added. On the Model page, add a .basalt pack, or choose Basalt as a model's engine and pick its pack.";
                 break;
             case "PolyStrata":
                 store.Value.PolyStrataRoot = polyRoot.Text = choice.Folder;
@@ -1569,7 +1569,7 @@ public sealed class MainForm : Form
             RefreshEstimates();
             UpdateStatus();
         }
-        catch (Exception ex) { modelTitle.Text = Selected.Name; modelDetails.Text = "Model unavailable: " + runtime.Redact(ex.Message); compatibility.Text = "! Select an accessible, valid GGUF model."; }
+        catch (Exception ex) { modelTitle.Text = Selected.Name; modelDetails.Text = "Model unavailable: " + runtime.Redact(ex.Message); compatibility.Text = "! Select an accessible, valid model file."; }
     }
     // Without models, the Model card explains how to add one instead of showing empty settings.
     void ShowEmptyState()
@@ -1834,6 +1834,12 @@ public sealed class MainForm : Form
         if (runtime.Active)
             throw new InvalidOperationException("Stop the server before changing this model's runtime.");
         var p = Selected;
+        if (BasaltPack.IsPackPath(p.Path) && runtimeChoice.Text != Basalt.Runtime)
+        {
+            loading = true; runtimeChoice.SelectedItem = p.RuntimeId; loading = false;
+            notice.Text = "This model is a .basalt pack, which only Basalt can run. Add the model's GGUF to use another engine.";
+            return;
+        }
         // A Flash-Next build pinned to the experimental llama.cpp runtime may still move to PolyStrata; only the
         // bundled llama.cpp choice is redirected to the runtime that can load it.
         if (CustomEngine.IsCustom(runtimeChoice.Text))
@@ -2091,7 +2097,7 @@ public sealed class MainForm : Form
         else
             placement.Text = "CPU placement: Unknown";
         bool mtpActive = Arguments.MtpActive(Selected, info);
-        string mtpState = Selected.RuntimeId == Basalt.Runtime ? "MTP on (Basalt pack)" : Selected.Acceleration == "Auto" ? (mtpActive ? "MTP on (Auto)" : "MTP off (Auto)") : "MTP " + Selected.Acceleration;
+        string mtpState = Selected.RuntimeId == Basalt.Runtime ? "Drafter from the Basalt pack" : Selected.Acceleration == "Auto" ? (mtpActive ? "MTP on (Auto)" : "MTP off (Auto)") : "MTP " + Selected.Acceleration;
         string ngramState = Selected.RuntimeId == Basalt.Runtime ? "Basalt suffix drafting" : Selected.Ngram == "Off" ? "N-gram off" : "N-gram " + Selected.Ngram;
         accelerationSummary.Text = $"Acceleration: {mtpState} · {ngramState}";
         var effective = Arguments.EffectiveCache(Selected, info);
@@ -2119,7 +2125,7 @@ public sealed class MainForm : Form
         {
             string? basaltProblem = Basalt.Problem(store.Value.BasaltRoot, Selected.BasaltPack, info);
             compatibility.Text = basaltProblem == null
-                ? $"✓ GGUF architecture: {info.Architecture}\n✓ Basalt pack has vision and MTP sections\n• Basalt manages its own expert placement and memory\n{runtimeEvidence}"
+                ? $"✓ Architecture: {info.Architecture}\n✓ Basalt pack is complete\n{BasaltPackFeatures(Selected.BasaltPack)}\n• Basalt manages its own expert placement and memory\n{runtimeEvidence}"
                 : "! Basalt: " + basaltProblem;
             compatibilitySummary.Text = basaltProblem ?? (runningCurrent ? "Basalt is running." : "Basalt pack is ready to start.");
             placement.Text = "Basalt manages GPU and RAM expert placement.";
@@ -2131,6 +2137,16 @@ public sealed class MainForm : Form
             : e.OverBudget ? "Action needed: estimated memory exceeds the selected policy budget." : e.Approximate ? "Compatibility is partly estimated; expand for evidence." : "No compatibility blocker detected.";
         tips.SetToolTip(compatibility, info.MtpEvidence);
         UpdateConditionalControls();
+    }
+    string BasaltPackFeatures(string path)
+    {
+        try
+        {
+            var pack = BasaltPack.Read(path);
+            return (pack.HasVision(info) ? "✓ Reads images" : "• Text only: the pack has no image encoder")
+                + (pack.HasDrafter ? "\n✓ Has a drafter for speculative decoding" : "\n• No drafter: runs without speculative decoding");
+        }
+        catch (Exception ex) when (ex is IOException or InvalidDataException or UnauthorizedAccessException) { return "! " + ex.Message; }
     }
     async Task Start(bool safe)
     {
@@ -2291,7 +2307,7 @@ public sealed class MainForm : Form
     }
     void BrowseModel()
     {
-        using var d = new OpenFileDialog { Filter = "GGUF model|*.gguf", Multiselect = true, InitialDirectory = store.Value.ModelsDirectory };
+        using var d = new OpenFileDialog { Filter = "Models (GGUF, Basalt pack)|*.gguf;*.basalt|GGUF model|*.gguf|Basalt model pack|*.basalt", Multiselect = true, InitialDirectory = store.Value.ModelsDirectory };
         if (d.ShowDialog(this) == DialogResult.OK)
             _ = Run(async () => { foreach (var path in d.FileNames) await AddModel(path); });
     }
@@ -2308,11 +2324,21 @@ public sealed class MainForm : Form
         }
         string preferred = store.Value.DefaultRuntime;
         bool customDefault = CustomEngine.IsCustom(preferred) && CustomEngine.HasServer(store.Value.CustomEngines.FirstOrDefault(e => CustomEngine.IdFor(e.Name) == preferred)?.Folder);
-        var p = new Profile { Path = path, Name = m.Name, MemorySafety = store.Value.DefaultMemorySafety, RuntimeId = customDefault ? preferred : engine.RequiresExperimentalRuntime(m) ? EngineManager.FlashNextRuntime : EngineManager.BundledRuntime };
+        // Only Basalt reads a .basalt pack, so a pack is its own model file and is never given to a llama.cpp engine.
+        bool pack = BasaltPack.IsPackPath(path);
+        var p = new Profile { Path = path, Name = m.Name, MemorySafety = store.Value.DefaultMemorySafety, BasaltPack = pack ? path : "", RuntimeId = pack ? Basalt.Runtime : customDefault ? preferred : engine.RequiresExperimentalRuntime(m) ? EngineManager.FlashNextRuntime : EngineManager.BundledRuntime };
         p.Alias = "local-" + p.Id[..12];
         p.Options["NativeContextLimit"] = m.NativeContext > 0 ? m.NativeContext : 262144;
         engine.EnsureCompatibleProfile(p, m);
-        MemoryEstimator.Optimize(p, m, hardware, backend);
+        if (pack)
+        {
+            // Basalt places the model itself, so Auto Optimize's llama.cpp sizes do not apply. 8-bit KV is what
+            // Basalt's model guides recommend.
+            p.Options["CacheK"] = p.Options["CacheV"] = "Q8_0";
+            p.Options["ContextSize"] = (int)Math.Min(m.NativeContext > 0 ? m.NativeContext : 32768, 32768);
+        }
+        else
+            MemoryEstimator.Optimize(p, m, hardware, backend);
         store.Value.Models.Add(p);
         store.Value.ActiveId = p.Id;
         await ReloadModels();
@@ -2326,7 +2352,7 @@ public sealed class MainForm : Form
         store.Value.ActiveId = store.Value.Models.FirstOrDefault()?.Id ?? "";
         store.Save();
         _ = ReloadModels();
-        notice.Text = "Removed from the launcher. The GGUF file remains in its original location.";
+        notice.Text = "Removed from the launcher. The model file remains in its original location.";
     }
     void BrowseFile(TextBox box, string filter)
     {
