@@ -1556,6 +1556,7 @@ public sealed class MainForm : Form
                 return;
             info = parsed;
             bool repaired = engine.EnsureCompatibleProfile(p, parsed);
+            Basalt.AdoptModelDefaults(p, parsed);
             backend = await ResolveBackend(p);
             probe = await engine.Inspect(backend, p);
             UpdateHardwareText();
@@ -1937,6 +1938,7 @@ public sealed class MainForm : Form
                 notice.Text = problem; return;
             }
             store.Value.BasaltRoot = root;
+            Basalt.KeepSampling(p); // chosen just now: the visible settings apply
             p.BasaltPack = pack;
             basaltPack.Text = pack; // before the next line, whose change event saves this field into the profile
             p.TurboQuantEnabled = false;

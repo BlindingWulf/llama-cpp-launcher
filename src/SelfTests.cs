@@ -654,6 +654,15 @@ public static class SelfTests
             Check("Thinking, effort and temperature reach Basalt", thinkOff[thinkOff.IndexOf("--reasoning-effort") + 1] == "none"
                 && thinkLow[thinkLow.IndexOf("--reasoning-effort") + 1] == "low" && thinkOff[thinkOff.IndexOf("--temperature") + 1] == "0.2"
                 && !denseArgs.Contains("--reasoning-effort") && !basaltArgs.Contains("--reasoning-effort"));
+            var olderQwen4 = new Profile { RuntimeId = Basalt.Runtime };
+            var qwen4Info = new ModelInfo { Architecture = "qwen4exp", Reasoning = true };
+            qwen4Info.Metadata["general.sampling.temp"] = 1.0;
+            bool adopted = Basalt.AdoptModelDefaults(olderQwen4, qwen4Info);
+            bool adoptedOk = adopted && olderQwen4.Options.B("Thinking") && olderQwen4.Options.S("ReasoningEffort") == "high" && olderQwen4.Options.D("Temperature") == 1.0;
+            olderQwen4.SetThinking(false);
+            Check("A Basalt model from an older launcher keeps the model's own thinking and temperature until the user changes them",
+                adoptedOk && !Basalt.AdoptModelDefaults(olderQwen4, qwen4Info) && !olderQwen4.Options.B("Thinking")
+                && !Basalt.AdoptModelDefaults(new Profile(), qwen4Info));
             string densePack = Path.Combine(root, "dense.basalt");
             WriteBasaltPack(densePack, 2, 0, Array.Empty<(string, byte[])[]>(), ("meta", Encoding.UTF8.GetBytes("{\"gguf_kv\":{\"general.architecture\":\"qwen4exp\"},\"checkpoint\":{\"experts\":null}}")));
             Check("A dense model's Basalt pack is read", GgufInspector.Inspect(densePack).Architecture == "qwen4exp");

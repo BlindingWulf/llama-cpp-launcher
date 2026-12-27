@@ -237,6 +237,22 @@ public static class Basalt
         if (PleInRam(model, ramGiB)) args.AddRange(new[] { "--ple-io", "ram" });
         return args;
     }
+    const string SamplingAdopted = "BasaltSamplingAdopted";
+    // Launchers before 1.4.0 did not pass thinking, effort and temperature to Basalt, so its models ran with their own
+    // defaults whatever the controls showed. The first time such a profile (or a newly added pack) is opened, the
+    // controls take those defaults, so it keeps answering as before; from then on they are the user's.
+    public static bool AdoptModelDefaults(Profile p, ModelInfo model)
+    {
+        if (p.RuntimeId != Runtime || p.Options.B(SamplingAdopted)) return false;
+        KeepSampling(p);
+        p.SetThinking(model.Reasoning);
+        p.Options["ReasoningEffort"] = "high";
+        p.Options["Temperature"] = model.Metadata.TryGetValue("general.sampling.temp", out var t)
+            && double.TryParse(Convert.ToString(t, CultureInfo.InvariantCulture), NumberStyles.Float, CultureInfo.InvariantCulture, out double temperature)
+            ? Math.Round(Math.Clamp(temperature, 0, 2), 2) : 1.0;
+        return true;
+    }
+    public static void KeepSampling(Profile p) => p.Options[SamplingAdopted] = true;
     public const int VramReserveMib = 2048;
     public const int ConversationCacheDiskMib = 24576;
 }
