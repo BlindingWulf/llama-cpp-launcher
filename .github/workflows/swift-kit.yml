@@ -1,51 +1,30 @@
-name: Swift Upgrade Kit
+name: Publish tested Swift Upgrade Kit
 on:
   push:
     branches: [swift-upgrade-kit-v1]
-    paths: ['SwiftKit/**', '.github/workflows/swift-kit.yml']
+    paths: ['.github/workflows/swift-kit.yml']
 permissions:
   contents: read
 jobs:
-  windows:
-    runs-on: windows-latest
-    timeout-minutes: 45
+  publish:
+    runs-on: ubuntu-latest
+    timeout-minutes: 8
+    permissions:
+      actions: read
+      contents: write
     steps:
-      - uses: actions/checkout@v5
-        with:
-          persist-credentials: false
-      - uses: actions/cache@v4
-        id: cache
-        with:
-          path: |
-            SwiftKit/*.hdr
-            SwiftKit/*.gz
-            SwiftKit/new.meta
-            SwiftKit/stock.i8
-            SwiftKit/model_file.py
-          key: swift-dense-01
-      - if: steps.cache.outputs.cache-hit != 'true'
-        working-directory: SwiftKit
-        run: |
-          python -m pip install --only-binary=:all: numpy==2.3.5
-          python -u prep.py
-      - name: package
-        working-directory: SwiftKit
-        run: python -u build.py package
-      - name: fixture
-        working-directory: SwiftKit
-        run: python -u build.py fixture
-      - name: test
-        working-directory: SwiftKit
-        run: python -u build.py test
-      - name: layout
-        working-directory: SwiftKit
-        run: python -u build.py layout
-      - name: basalt
-        working-directory: SwiftKit
-        run: python -u build.py basalt
-      - if: hashFiles('SwiftKit/SwiftUpgrade.zip') != ''
-        uses: actions/upload-artifact@v4
+      - name: Retrieve the tested ZIP
+        uses: actions/download-artifact@v5
         with:
           name: SwiftUpgrade
-          path: SwiftKit/SwiftUpgrade.zip
-          retention-days: 2
+          run-id: 52836189973
+          github-token: ${{ github.token }}
+      - name: Verify exact artifact and create separate prerelease
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          test "$(stat -c %s SwiftUpgrade.zip)" = "111969606"
+          echo "1b1e4122354dd50588d474f41e932b1634476f3f7b322c8e324b43099940f0bc  SwiftUpgrade.zip" | sha256sum -c -
+          gh release create swift-kit-v1.0.0 SwiftUpgrade.zip --target 09bf8f39567bd762f12091f02161d7f3dac3a0e2 --prerelease --latest=false --title "Swift Upgrade Kit 1.0 • Windows x64" --notes "Standalone offline Qwen4-35B-A3B NVFP4 projection upgrade. Extract the entire ZIP and open SwiftUpgrade.exe. Requires the stock pack with SHA-256 starting 09bc931b and 33 GiB free. Keeps the original file. Uses your existing Basalt installation for inference. Tested on Windows with real projection data and a sparse structural fixture. GPU inference and complete stock-to-output execution remain untested. ZIP size 111969606 bytes. SHA-256 1b1e4122354dd50588d474f41e932b1634476f3f7b322c8e324b43099940f0bc"
