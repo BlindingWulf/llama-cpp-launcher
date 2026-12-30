@@ -7,7 +7,11 @@ using System.Windows.Forms;
 class Tests {
  static void Ok(bool b,string t){if(!b)throw new Exception("FAILED "+t);Console.WriteLine("PASS "+t);}
  static void Fail(Action a,string expect){try{a();}catch(Exception ex){if(ex.Message.IndexOf(expect,StringComparison.OrdinalIgnoreCase)>=0){Console.WriteLine("PASS rejection: "+expect);return;}throw;}throw new Exception("Accepted "+expect);}
- [STAThread] static void Main(){
+ [STAThread] static int Main(){
+  try{Application.SetUnhandledExceptionMode(UnhandledExceptionMode.ThrowException); Run();return 0;}
+  catch(Exception e){Console.Error.WriteLine(e);return 1;}
+ }
+ static void Run(){
   string src=Path.GetFullPath("test stock.basalt"),dst=Path.GetFullPath("test hybrid.basalt"),part=dst+".swift-part";
   var hdr=File.ReadAllBytes("test.hdr");string stock=File.ReadAllText("test.sha"),head;
   using(var f=File.OpenRead(src))head=Upgrade.Hash(Upgrade.Header(f));

@@ -28,9 +28,21 @@ jobs:
         run: |
           python -m pip install --only-binary=:all: numpy==2.3.5
           python -u prep.py
-      - if: hashFiles('SwiftKit/build.py') != ''
+      - name: package
         working-directory: SwiftKit
-        run: python build.py
+        run: python -u build.py package
+      - name: fixture
+        working-directory: SwiftKit
+        run: python -u build.py fixture
+      - name: test
+        working-directory: SwiftKit
+        run: python -u build.py test
+      - name: layout
+        working-directory: SwiftKit
+        run: python -u build.py layout
+      - name: basalt
+        working-directory: SwiftKit
+        run: python -u build.py basalt
       - if: hashFiles('SwiftKit/SwiftUpgrade.zip') != ''
         uses: actions/upload-artifact@v4
         with:
