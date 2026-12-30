@@ -281,7 +281,7 @@ public static class GgufInspector
                 System.Text.Json.JsonValueKind.String => item.Value.GetString() ?? "",
                 System.Text.Json.JsonValueKind.True => true,
                 System.Text.Json.JsonValueKind.False => false,
-                System.Text.Json.JsonValueKind.Number => item.Value.TryGetInt64(out long n) ? n : item.Value.GetDouble(),
+                System.Text.Json.JsonValueKind.Number => item.Value.TryGetInt64(out long n) ? (object)n : item.Value.GetDouble(),
                 System.Text.Json.JsonValueKind.Array => $"Array ({item.Value.GetArrayLength()} entries)",
                 _ => item.Value.ToString()
             };
@@ -309,7 +309,7 @@ public static class GgufInspector
             info.Quantization = (fmt.GetString() ?? "").ToUpperInvariant();
         info.Quantization += " (Basalt pack)";
         // Packs converted from a checkpoint keep no chat template. Every qwen4exp model (Qwen4, Qwen3.8 Flash-Next) reasons.
-        if (!info.HasTemplate && info.Architecture.Equals("qwen4exp", StringComparison.OrdinalIgnoreCase))
+        if (!info.HasTemplate && info.Architecture is "qwen4exp" or "mistral5")
             info.Reasoning = true;
         Finish(info, mtpTensor, pleParameters, "Basalt pack");
         return info;

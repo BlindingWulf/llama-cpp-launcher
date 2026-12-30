@@ -77,7 +77,7 @@ public static class Basalt
         http.DefaultRequestHeaders.Authorization = new System.Net.Http.Headers.AuthenticationHeaderValue("Bearer", apiKey);
         string body = JsonSerializer.Serialize(new
         {
-            model = alias, max_tokens = 1, temperature = 0, reasoning_effort = "off",
+            model = alias, max_tokens = 1, temperature = 0, reasoning_effort = "none",
             messages = new[] { new { role = "user", content = "Reply with OK." } }
         });
         try
@@ -140,7 +140,33 @@ public static class Basalt
         catch (UnauthorizedAccessException ex) { return "Cannot read Basalt pack: " + ex.Message; }
         return null;
     }
-    // The KV formats each architecture takes (Basalt 0.11, docs/configuration/engine: "kv"), preferred first for F16. Basalt
+    // Basalt 0.12 added host KV. Mistral also supports parallel requests on recent builds. Check the installed flag declarations
+    // so an older server or a custom build keeps its original launch options.
+    static string EngineFlag(string root, string name, string field = "flag")
+    {
+        string table = Source(root, "data", "flags.toml");
+        int start = table.IndexOf(name + "." + field + " =", StringComparison.Ordinal);
+        if (start < 0) return "";
+        int end = table.IndexOf('\n', start);
+        return table[start..(end < 0 ? table.Length : end)];
+    }
+
+    public static bool SupportsHostKv(string root, string architecture)
+    {
+        if (architecture is not ("mistral5" or "museglimmer")) return false;
+        string flag = EngineFlag(root, "kv-resident");
+        return flag.Contains("host") && flag.Contains("\"" + architecture + "\"");
+    }
+
+    public static bool SupportsSlots(string root, string architecture)
+    {
+        if (architecture is "ernie55" or "glm5next" or "glm5-next") return false;
+        if (architecture != "mistral5") return true;
+        string flag = EngineFlag(root, "max-running");
+        return flag.Contains("except") && !flag.Contains("mistral5");
+    }
+
+    // KV formats, preferred first for F16. Basalt
     // refuses to start with another model's format. An architecture that is not listed gets no --kv and so its own default.
     static readonly Dictionary<string, string[]> KvFormats = new(StringComparer.OrdinalIgnoreCase)
     {
@@ -160,18 +186,19 @@ public static class Basalt
     // precise, else the model's most precise.
     public static string? KvFor(string root, string architecture, string cacheK, string cacheV)
     {
-        bool f16 = cacheK.Equals("F16", StringComparison.OrdinalIgnoreCase) || cacheV.Equals("F16", StringComparison.OrdinalIgnoreCase);
+        static bool Full(string type) => type.ToUpperInvariant() is "F16" or "BF16" or "F32";
+        bool f16 = Full(cacheK) || Full(cacheV);
         string wanted = f16 ? "fp16" : PolyStrata.KvFor(cacheK, cacheV).Kv;
         if (!HasFlagTable(root) && architecture.Equals("qwen4exp", StringComparison.OrdinalIgnoreCase))
             return wanted;
         if (!KvFormats.TryGetValue(architecture, out var formats)) return null;
         if (wanted == "q4_0") wanted = "nvfp4";
+        if (architecture == "gemma4" && wanted == "nvfp4" && EngineFlag(root, "kv", "doc").Contains("Gemma 4: `fp16`, `fp8`, `nvfp4`"))
+            return "nvfp4";
         if (formats.Contains(wanted)) return wanted;
         static int Rank(string kv) => kv switch { "fp16" => 3, "int8" or "fp8" => 2, "k8v4" => 1, _ => 0 };
         return formats.LastOrDefault(kv => Rank(kv) >= Rank(wanted)) ?? formats[0];
     }
-    // These models read one sequence at a time and refuse a slot count.
-    static bool OneSlot(string architecture) => architecture is "ernie55" or "glm5next" or "glm5-next" or "mistral5";
     // Basalt 0.5+ serves qwen4exp packs (Flash-Next, Qwen4) from an elastic KV pool: its server sets their slot count
     // with --max-running and refuses --parallel above 1, while 0.3.x servers only know --parallel. Read from the install's
     // own server source or flag table, as llama-server's flags are read from what it advertises.
@@ -197,7 +224,7 @@ public static class Basalt
         BasaltPack? pack = null;
         try { pack = BasaltPack.Read(p.BasaltPack); }
         catch (Exception ex) when (ex is IOException or InvalidDataException or UnauthorizedAccessException or ArgumentException) { } // Problem() reports it
-        int slots = OneSlot(architecture) ? 1 : Math.Clamp(p.Options.I("PolyParallelSlots", 1), 1, 8);
+        int slots = SupportsSlots(s.BasaltRoot, architecture) ? Math.Clamp(p.Options.I("PolyParallelSlots", 1), 1, 8) : 1;
         var args = new List<string> { "-m", "serve.server", "--engine-bin", Engine(s.BasaltRoot), "--model", p.BasaltPack,
             "--alias", p.Alias, "--host", "127.0.0.1", "--port", s.Port.ToString(CultureInfo.InvariantCulture),
             "--api-key", s.ApiKey, "--gpu", "0",
@@ -221,6 +248,8 @@ public static class Basalt
             "--vram-reserve-mib", VramReserveMib.ToString(CultureInfo.InvariantCulture) };
         if (KvFor(s.BasaltRoot, architecture, p.Options.S("CacheK", "Q8_0"), p.Options.S("CacheV", "Q8_0")) is string kv)
             args.AddRange(new[] { "--kv", kv });
+        if (p.Options.B("BasaltHostKv") && SupportsHostKv(s.BasaltRoot, architecture))
+            args.AddRange(new[] { "--kv-resident", "host" });
         // Other families choose their own window from the pack's drafter (4 to 16); a fixed 8 would narrow or widen it.
         if (flashNextFamily && pack?.HasDrafter != false)
             args.AddRange(new[] { "--spec", "8" });
@@ -234,7 +263,7 @@ public static class Basalt
         if (model?.Reasoning == true && (HasFlagTable(s.BasaltRoot) || Source(s.BasaltRoot, "serve", "config.py").Contains("\"--reasoning-effort\"", StringComparison.Ordinal)))
             args.AddRange(new[] { "--reasoning-effort", p.Options.B("Thinking") ? p.Options.S("ReasoningEffort", "medium").ToLowerInvariant() : "none" });
         args.AddRange(new[] { "--temperature", p.Options.S("Temperature", "0.7") });
-        if (PleInRam(model, ramGiB)) args.AddRange(new[] { "--ple-io", "ram" });
+        if (architecture is ("qwen4exp" or "deepseek41" or "hy4flash" or "hy_v4_flash") && PleInRam(model, ramGiB)) args.AddRange(new[] { "--ple-io", "ram" });
         return args;
     }
     const string SamplingAdopted = "BasaltSamplingAdopted";

@@ -645,6 +645,41 @@ public static class SelfTests
             Check("Other Basalt models keep their drafter's own window, take slots only when they have them, and hold a Custom RAM reserve",
                 !denseArgs.Contains("--spec") && denseArgs[denseArgs.IndexOf("--max-running") + 1] == "2" && !oneSlotArgs.Contains("--max-running")
                 && denseArgs[denseArgs.IndexOf("--ram-reserve-mib") + 1] == "10240" && !basaltArgs.Contains("--ram-reserve-mib"));
+            string nanoPath = Path.Combine(root, "nano.basalt");
+            WriteBasaltPack(nanoPath, 2, 0, Array.Empty<(string, byte[])[]>(), ("meta", Encoding.UTF8.GetBytes(
+                """{"gguf_kv":{"general.architecture":"mistral5","mistral5.vision.block_count":24}}""")));
+            var nano = GgufInspector.Inspect(nanoPath);
+            var nanoProfile = new Profile { RuntimeId = Basalt.Runtime, Alias = "nano", BasaltPack = nanoPath };
+            nanoProfile.Options["PolyParallelSlots"] = 2;
+            nanoProfile.Options["BasaltHostKv"] = true;
+            var oldNano = Basalt.Arguments(basaltSettings, nanoProfile, nano);
+            Check("Old Basalt releases receive no unsupported Mistral flags",
+                !oldNano.Contains("--kv-resident") && !oldNano.Contains("--max-running"));
+            string modernRoot = Path.Combine(root, "Basalt 0.12");
+            Directory.CreateDirectory(Path.Combine(modernRoot, "data"));
+            File.WriteAllText(Path.Combine(modernRoot, "data", "flags.toml"), """
+                [engine]
+                max-running.flag = {except = ["ernie55", "glm5next"]}
+                kv-resident.flag = {value = "N|host|auto", models = ["qwen4exp", "mistral5", "museglimmer"]}
+                kv.doc = {type = "Gemma 4: `fp16`, `fp8`, `nvfp4`"}
+                """);
+            var modern = new Settings { BasaltRoot = modernRoot, Port = 8123, ApiKey = "fixture-key" };
+            var nanoArgs = Basalt.Arguments(modern, nanoProfile, nano);
+            Check("Basalt 0.12 recognizes inline vision, host KV, and parallel Mistral requests",
+                nano.Reasoning && nanoArgs[nanoArgs.IndexOf("--vision") + 1] == "dynamic"
+                && nanoArgs[nanoArgs.IndexOf("--kv-resident") + 1] == "host"
+                && nanoArgs[nanoArgs.IndexOf("--max-running") + 1] == "2"
+                && Basalt.SupportsHostKv(modernRoot, "museglimmer")
+                && !Basalt.SupportsHostKv(modernRoot, "qwen4exp")
+                && !Basalt.SupportsSlots(modernRoot, "glm5-next"));
+            nanoProfile.Options["BasaltHostKv"] = false;
+            Check("Basalt host KV is opt-in and cache choices respect model precision",
+                !Basalt.Arguments(modern, nanoProfile, nano).Contains("--kv-resident")
+                && Basalt.KvFor(modernRoot, "gemma4", "Q4_0", "Q4_0") == "nvfp4"
+                && Basalt.KvFor(modernRoot, "qwen4exp", "BF16", "BF16") == "fp16");
+            // Replay only synthetic arguments (never saved settings) against the release's parser in Windows CI.
+            File.WriteAllText(Path.Combine(output, "basalt-args.json"), JsonSerializer.Serialize(
+                new[] { nanoArgs, Basalt.Arguments(modern, basaltProfile, qwen4Ple, 94) }));
             var thinker = new Profile { RuntimeId = Basalt.Runtime, BasaltPack = basaltPack, Alias = "thinker" };
             thinker.Options["Temperature"] = 0.2;
             var thinkOff = Basalt.Arguments(basaltSettings, thinker, new ModelInfo { Architecture = "qwen4exp", Reasoning = true });

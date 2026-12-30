@@ -8,7 +8,7 @@ set "RESULT=%ERRORLEVEL%"
 if not defined KIT_NO_PAUSE pause
 exit /b %RESULT%
 #PSSTART
-# Installs Basalt 0.11.0 for the launcher from the files next to this one. Uses no internet.
+# Installs Basalt 0.12.0 for the launcher from the files next to this one. Uses no internet.
 $ErrorActionPreference='Stop'
 $ProgressPreference='SilentlyContinue'
 function Say($text){Write-Host "`n== $text" -ForegroundColor Cyan}
@@ -20,13 +20,17 @@ try{
     if(-not(Test-Path -LiteralPath $sums)){throw 'The other files are missing. Right-click the zip, choose Extract All, and run this from the extracted folder.'}
 
     Say 'Checking the download'
+    $required=@('basalt-v0.12.0-windows-x64.zip','python.zip','requirements.txt')
     foreach($line in Get-Content -LiteralPath $sums){
         if(-not $line.Trim()){continue}
         $hash,$name=$line -split '\s+',2
+        if($hash -notmatch '^[0-9a-f]{64}$' -or ($name -notin $required -and $name -notmatch '^wheels\\[\w.+-]+\.whl$')){throw 'Invalid files.sha256 entry.'}
+        $required=@($required | Where-Object {$_ -ne $name})
         $file=Join-Path $kit $name
         if(-not(Test-Path -LiteralPath $file)){throw "Missing: $name. Extract the whole zip again."}
         if((Sha $file) -ne $hash){throw "Damaged: $name. Copy or download the zip again."}
     }
+    if($required.Count){throw "Missing checksum for $($required[0]). Extract the kit again."}
     Write-Host 'All files are complete.'
 
     Say 'Checking the launcher'
@@ -41,11 +45,11 @@ try{
     if((AppVersion) -lt [version]'1.4.0'){throw 'Launcher 1.4.0 is not installed. Put LlamaLauncher-Setup.exe in this folder, or install it first, then run this again.'}
     Write-Host "Launcher $(AppVersion) is installed."
 
-    Say 'Installing Basalt 0.11.0'
+    Say 'Installing Basalt 0.12.0'
     $base=Join-Path $env:LOCALAPPDATA 'Basalt'
-    $root=Join-Path $base 'basalt-v0.11.0-windows-x64'
+    $root=Join-Path $base 'basalt-v0.12.0-windows-x64'
     New-Item -ItemType Directory -Force $base|Out-Null
-    Expand-Archive -LiteralPath (Join-Path $kit 'basalt-v0.11.0-windows-x64.zip') -DestinationPath $base -Force
+    Expand-Archive -LiteralPath (Join-Path $kit 'basalt-v0.12.0-windows-x64.zip') -DestinationPath $base -Force
     $python=Join-Path $root 'python\python.exe'
     Expand-Archive -LiteralPath (Join-Path $kit 'python.zip') -DestinationPath $root -Force
     foreach($dll in 'cublas64_13.dll','cublasLt64_13.dll'){Copy-Item -LiteralPath (Join-Path $app "runtime\bundled\cuda\$dll") -Destination (Join-Path $root "bin\$dll") -Force}
@@ -55,9 +59,9 @@ try{
     & $venv -m pip install --quiet --disable-pip-version-check --no-index --no-deps --require-hashes --find-links (Join-Path $kit 'wheels') -r (Join-Path $kit 'requirements.txt')
     if($LASTEXITCODE){throw 'The Python parts could not be installed.'}
     Push-Location -LiteralPath $root
-    try{& $venv (Join-Path $root 'serve\server.py') --help|Out-Null}finally{Pop-Location}
-    if($LASTEXITCODE){throw 'The Basalt server does not start.'}
-    Write-Host 'Basalt is installed and its server starts.'
+    try{& $venv -m serve.server --help|Out-Null}finally{Pop-Location}
+    if($LASTEXITCODE){throw 'The Basalt server CLI could not load.'}
+    Write-Host 'Basalt is installed and the server CLI loads.'
 
     Say 'Checking your Qwen 4 35B file'
     $known=@{
@@ -71,7 +75,7 @@ try{
     }
     $settings=Join-Path $env:LOCALAPPDATA 'LlamaLauncher\settings.json'
     if(Test-Path -LiteralPath $settings){
-        try{foreach($p in (Get-Content -LiteralPath $settings -Raw -Encoding UTF8|ConvertFrom-Json).Profiles){$models+=@($p.Path,$p.BasaltPack)|Where-Object {$_ -like '*.basalt'}}}catch{}
+        try{foreach($p in (Get-Content -LiteralPath $settings -Raw -Encoding UTF8|ConvertFrom-Json).Models){$models+=@($p.Path,$p.BasaltPack)|Where-Object {$_ -like '*.basalt'}}}catch{}
     }
     $models=@($models|Where-Object {$_ -and (Test-Path -LiteralPath $_)}|Sort-Object -Unique)
     if(-not $models.Count){Write-Host 'No .basalt file found. To have it checked, put it in this folder and run this again.' -ForegroundColor Yellow}
