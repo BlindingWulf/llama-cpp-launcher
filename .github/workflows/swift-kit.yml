@@ -1,0 +1,28 @@
+name: Swift Upgrade Kit
+on:
+  push:
+    branches: [swift-upgrade-kit-v1]
+    paths: ['SwiftKit/**', '.github/workflows/swift-kit.yml']
+permissions:
+  contents: read
+jobs:
+  windows:
+    runs-on: windows-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - run: |
+          go version
+          python --version
+          Get-PSDrive D
+      - if: hashFiles('SwiftKit/build.py') != ''
+        working-directory: SwiftKit
+        run: python build.py
+      - if: hashFiles('SwiftKit/SwiftUpgrade.zip') != ''
+        uses: actions/upload-artifact@v4
+        with:
+          name: SwiftUpgrade
+          path: SwiftKit/SwiftUpgrade.zip
+          retention-days: 2
