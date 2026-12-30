@@ -1,0 +1,62 @@
+# Builds LlamaLauncher-Setup.exe on Windows and keeps it as a build download. It publishes nothing.
+name: Build installer
+on:
+  workflow_dispatch:
+  workflow_call:
+permissions:
+  contents: read
+jobs:
+  build:
+    runs-on: windows-latest
+    timeout-minutes: 60
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      - uses: actions/checkout@v4
+      - name: Take the TurboQuant runtime from the 1.3.9 installer
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $ErrorActionPreference='Stop'
+          New-Item -ItemType Directory -Force .tools | Out-Null
+          gh release download v1.3.9 --repo $env:GITHUB_REPOSITORY --pattern LlamaLauncher-Setup.exe --dir .tools
+          if($LASTEXITCODE){throw 'Download failed'}
+          if((Get-FileHash .tools\LlamaLauncher-Setup.exe).Hash -ne '0158f25fb0bac43ce7c9c0a174d9872097c2596dfa15654ef4bca5c142527f5a'){throw '1.3.9 installer hash mismatch'}
+          $p=Start-Process .tools\LlamaLauncher-Setup.exe -ArgumentList '/quiet','/norestart' -Wait -PassThru
+          if($p.ExitCode -notin 0,3010){throw "1.3.9 setup exited with $($p.ExitCode)"}
+          $source="$env:LOCALAPPDATA\Programs\LlamaLauncher\runtime\experimental\turboquant-cuda-b10726"
+          if((Get-FileHash "$source\runtime-manifest.json").Hash -ne '6d142fa09e468db175fc24abe16f020c6df4400031dd57e7cacb81c6b9d42a5a'){throw 'TurboQuant manifest mismatch'}
+          New-Item -ItemType Directory -Force runtime\experimental | Out-Null
+          Copy-Item $source runtime\experimental -Recurse
+          Remove-Item .tools\LlamaLauncher-Setup.exe
+      - name: Build and self-test
+        run: ./build.ps1
+      - name: Show failed self-tests
+        if: failure()
+        run: if(Test-Path .tools\acceptance\test-results.json){Get-Content .tools\acceptance\test-results.json}
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Basalt-test-arguments
+          path: .tools/acceptance/basalt-args.json
+          if-no-files-found: error
+          retention-days: 7
+      - name: Upgrade the installed 1.3.9 with the new installer
+        run: |
+          $ErrorActionPreference='Stop'
+          $version=(Select-Xml -Path src\Launcher.csproj -XPath '//Version').Node.InnerText
+          New-Item -ItemType Directory out | Out-Null
+          Copy-Item "dist\clean-release-$version\Setup.exe" out\LlamaLauncher-Setup.exe
+          $p=Start-Process out\LlamaLauncher-Setup.exe -ArgumentList '/quiet','/norestart' -Wait -PassThru
+          if($p.ExitCode -notin 0,3010){throw "Setup exited with $($p.ExitCode)"}
+          $installed=(Get-Item "$env:LOCALAPPDATA\Programs\LlamaLauncher\LlamaLauncher.exe").VersionInfo.ProductVersion
+          Write-Output "Installed: $installed"
+          if(-not $installed.StartsWith($version)){throw 'The upgrade did not install the new version'}
+          Get-FileHash out\LlamaLauncher-Setup.exe | Format-List
+      - uses: actions/upload-artifact@v4
+        with:
+          name: LlamaLauncher-Setup
+          path: out/LlamaLauncher-Setup.exe
+          compression-level: 0
+          retention-days: 7
+          if-no-files-found: error

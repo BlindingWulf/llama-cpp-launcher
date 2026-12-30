@@ -14,6 +14,8 @@ public sealed class MainForm : Form
     Hardware hardware = new(); ModelInfo? info; Probe? probe; string backend = "Detecting…"; bool loading = true, busy, closing, unsaved, restartRequired;
     readonly ThemedComboBox models = new(), theme = new(), acceleration = new(), cacheK = new(), cacheV = new(), gpu = new(), backendChoice = new(), runtimeChoice = new(), effort = new(), ngram = new(), memorySafety = new(), customAction = new(), defaultMemorySafety = new(), turboPreset = new(), turboK = new(), turboV = new(), defaultEngine = new();
     readonly ThemedNumericUpDown llamaParallel = new(), polyParallel = new(), context = new(), threads = new(), batch = new(), ubatch = new(), draft = new(), draftPMin = new(), temperature = new(), cpuMoeLayers = new(), workingSetLimit = new(), port = new(), customVramReserve = new(), customRamReserve = new();
+    readonly CheckBox basaltHostKv = new ToggleSwitch { Text = "Use system RAM for Basalt KV cache" };
+    Control basaltHostRow = null!, ramKvRow = null!;
     readonly CheckBox ramKv = new ToggleSwitch { Text = "Keep the context cache in system RAM" };
     readonly CheckBox thinking = new ToggleSwitch { Text = "Thinking" }, flash = new ToggleSwitch { Text = "Flash Attention" }, cpuMoe = new ToggleSwitch { Text = "Use hybrid MoE placement" }, moeCache = new ToggleSwitch { Text = "Dynamic GPU expert cache" }, draftSampling = new ToggleSwitch { Text = "Probabilistic draft verification" }, turboEnabled = new ToggleSwitch { Text = "Use TurboQuant for this model" }, showTurbo = new ToggleSwitch { Text = "Show TurboQuant controls on the Model page" }, lan = new ToggleSwitch { Text = "Allow devices on my local network to connect" }, autoCheck = new ToggleSwitch { Text = "Check for engine updates when I open this page" };
     readonly TextBox custom = new(), projector = new(), template = new(), draftModel = new(), key = new() { UseSystemPasswordChar = true, ReadOnly = true }, modelFolder = new();
@@ -215,6 +217,7 @@ public sealed class MainForm : Form
         gpu.TextChanged += (_, _) => Changed();
         thinking.CheckedChanged += (_, _) => Changed();
         flash.CheckedChanged += (_, _) => Changed();
+        basaltHostKv.CheckedChanged += (_, _) => Changed();
         ramKv.CheckedChanged += (_, _) => Changed();
         cpuMoe.CheckedChanged += (_, _) => Changed();
         moeCache.CheckedChanged += (_, _) => Changed();
@@ -223,7 +226,7 @@ public sealed class MainForm : Form
         showTurbo.CheckedChanged += ShowTurboChanged;
         showPoly.CheckedChanged += ShowPolyChanged;
         polyRoot.Leave += (_, _) => { if (!loading && store.Value.PolyStrataRoot != polyRoot.Text.Trim()) { store.Value.PolyStrataRoot = polyRoot.Text.Trim(); store.Save(); RefreshEngineStatus(); } };
-        basaltRoot.Leave += (_, _) => { if (!loading && store.Value.BasaltRoot != basaltRoot.Text.Trim()) { store.Value.BasaltRoot = basaltRoot.Text.Trim(); store.Save(); RefreshEngineStatus(); } };
+        basaltRoot.Leave += (_, _) => { if (!loading && store.Value.BasaltRoot != basaltRoot.Text.Trim()) { store.Value.BasaltRoot = basaltRoot.Text.Trim(); store.Save(); RefreshEngineStatus(); RefreshEstimates(); } };
         basaltPack.Leave += (_, _) => { if (!loading && Selected != null && Selected.BasaltPack != basaltPack.Text.Trim()) { Selected.BasaltPack = basaltPack.Text.Trim(); store.Save(); RefreshEstimates(); } };
         lan.CheckedChanged += (_, _) => { Changed(); UpdateStatus(); };
         port.ValueChanged += (_, _) => UpdateStatus();
@@ -700,7 +703,8 @@ public sealed class MainForm : Form
         Row(memoryColumn, "Memory safety", memorySafetyField, null, 104);
         Add(memoryColumn, customMemoryPanel);
         Add(performanceColumn, Flow(flash));
-        Add(performanceColumn, Flow(ramKv, Info("For llama.cpp only: keep the context (KV) cache in system RAM instead of GPU memory. This frees VRAM but uses more RAM and can slow inference, especially with long contexts. Memory estimates may not reflect this placement. Save and restart to apply.")));
+        Add(performanceColumn, basaltHostRow = Flow(basaltHostKv, Info("Basalt 0.12 or newer can store large KV rows in system RAM for Mistral 5 Nano and Muse Glimmer. This frees VRAM but can slow long prompts. Memory estimates may not reflect this placement. Save and restart to apply.")));
+        Add(performanceColumn, ramKvRow = Flow(ramKv, Info("For llama.cpp only: keep the context (KV) cache in system RAM instead of GPU memory. This frees VRAM but uses more RAM and can slow inference, especially with long contexts. Memory estimates may not reflect this placement. Save and restart to apply.")));
         Add(performanceColumn, LabelWithInfo(placement, "GPU offload and CPU placement share one setting. CPU placement is derived when the model layout is known; hybrid or incomplete metadata remains approximate or Unknown."));
         var advancedLink = new LinkLabel { Text = "Speculative decoding settings", AutoSize = true, Margin = new Padding(0, 4, 0, 2), TabStop = true, UseMnemonic = false };
         advancedLink.LinkClicked += (_, _) => tabs.SelectedTab = advancedPage;
@@ -1614,6 +1618,7 @@ public sealed class MainForm : Form
         thinking.Checked = o.B("Thinking");
         temperature.Value = Math.Clamp((decimal)o.D("Temperature", 0.7), 0, 2);
         flash.Checked = o.B("FlashAttention");
+        basaltHostKv.Checked = o.B("BasaltHostKv");
         ramKv.Checked = o.B("ContextCacheInRam");
         cpuMoe.Checked = o.B("CpuMoe");
         cpuMoeLayers.Value = Math.Clamp(o.I("CpuMoeLayers", 36), (int)cpuMoeLayers.Minimum, (int)cpuMoeLayers.Maximum);
@@ -1681,6 +1686,7 @@ public sealed class MainForm : Form
         p.SetThinking(thinking.Checked);
         o["Temperature"] = (double)temperature.Value;
         o["FlashAttention"] = flash.Checked;
+        o["BasaltHostKv"] = basaltHostKv.Checked;
         o["ContextCacheInRam"] = ramKv.Checked;
         o["CpuMoe"] = cpuMoe.Checked;
         o["CpuMoeLayers"] = (int)cpuMoeLayers.Value;
@@ -2019,6 +2025,9 @@ public sealed class MainForm : Form
         // Only the slot count of the engine in use is shown, under one name.
         llamaSlotsRow.Visible = !external;
         polySlotsRow.Visible = external;
+        polyParallel.Enabled = id != Basalt.Runtime || Basalt.SupportsSlots(store.Value.BasaltRoot, info?.Architecture ?? "");
+        ramKvRow.Visible = !external;
+        basaltHostRow.Visible = id == Basalt.Runtime && Basalt.SupportsHostKv(store.Value.BasaltRoot, info?.Architecture ?? "");
         basaltPackRow.Visible = id == Basalt.Runtime;
         moeCard.Enabled = !external;
         engineHint.Text = Selected == null ? "" : id switch
@@ -2152,6 +2161,11 @@ public sealed class MainForm : Form
                 ? $"✓ Architecture: {info.Architecture}\n✓ Basalt pack is complete\n{BasaltPackFeatures(Selected.BasaltPack)}\n• Basalt manages its own expert placement and memory\n{runtimeEvidence}"
                 : "! Basalt: " + basaltProblem;
             compatibilitySummary.Text = basaltProblem ?? (runningCurrent ? "Basalt is running." : "Basalt pack is ready to start.");
+            string kv = Basalt.KvFor(store.Value.BasaltRoot, info.Architecture, cacheK.Text, cacheV.Text) ?? "model default";
+            bool host = basaltHostKv.Checked && Basalt.SupportsHostKv(store.Value.BasaltRoot, info.Architecture);
+            effectiveCache.Text = $"Effective Basalt cache: {kv}" + (host ? " · host RAM" : "");
+            if (info.Architecture == "qwen35moe" && basaltProblem == null && !runningCurrent)
+                compatibilitySummary.Text = "Qwen3.6 MoE needs a custom qwen35moe build on Basalt 0.12. The stock release omits it.";
             placement.Text = "Basalt manages GPU and RAM expert placement.";
         }
         else

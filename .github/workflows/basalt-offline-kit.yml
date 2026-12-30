@@ -1,0 +1,106 @@
+# Packs Basalt with everything it needs to be installed without internet, and tests that install. It publishes nothing.
+name: Basalt offline kit
+on:
+  workflow_dispatch:
+  push:
+    branches: ['codex/basalt-*']
+    paths: ['src/**', 'scripts/offline/**', '.github/workflows/**', 'build.ps1', 'dependencies.lock.json']
+permissions:
+  contents: read
+  actions: read
+jobs:
+  installer:
+    uses: ./.github/workflows/build-installer.yml
+  kit:
+    needs: installer
+    runs-on: windows-latest
+    timeout-minutes: 30
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      - uses: actions/checkout@v4
+      - name: Pack
+        run: |
+          $ErrorActionPreference='Stop'; $PSNativeCommandUseErrorActionPreference=$true
+          New-Item -ItemType Directory kit,work | Out-Null
+          $zip='kit\basalt-v0.12.0-windows-x64.zip'
+          $release=Invoke-RestMethod https://api.github.com/repos/jesdga95/basalt/releases/tags/v0.12.0
+          $name=Split-Path $zip -Leaf
+          $asset=@($release.assets | Where-Object name -eq $name)
+          if($asset.Count -ne 1 -or $asset[0].digest -notmatch '^sha256:[a-f0-9]{64}$'){throw 'Missing Windows release or digest'}
+          Invoke-WebRequest "https://github.com/jesdga95/basalt/releases/download/v0.12.0/$name" -OutFile $zip
+          if("sha256:$((Get-FileHash $zip).Hash)" -ne $asset[0].digest){throw 'Basalt hash mismatch'}
+          Expand-Archive $zip work
+          pip install --quiet uv
+          uv python install 3.13 --install-dir work\py
+          $py=(Get-ChildItem work\py -Directory | Where-Object {-not $_.LinkType -and (Test-Path "$($_.FullName)\python.exe")} | Select-Object -First 1).FullName
+          Get-ChildItem $py -Recurse -Directory -Filter __pycache__ | Remove-Item -Recurse -Force
+          Move-Item $py work\python
+          Compress-Archive work\python kit\python.zip
+          uv export --quiet --frozen --no-dev --no-emit-project --directory work\basalt-v0.12.0-windows-x64 --format requirements-txt -o "$PWD\kit\requirements.txt"
+          work\python\python.exe -m pip download --quiet --only-binary :all: --no-deps --require-hashes -r kit\requirements.txt -d kit\wheels
+          Copy-Item scripts\offline\Install-Basalt.cmd kit
+          $names=@('basalt-v0.12.0-windows-x64.zip','python.zip','requirements.txt')+@(Get-ChildItem kit\wheels -File | ForEach-Object {"wheels\$($_.Name)"})
+          $names | ForEach-Object {"$((Get-FileHash "kit\$_").Hash)  $_"} | Set-Content kit\files.sha256
+          Get-Content kit\files.sha256
+      - uses: actions/download-artifact@v4
+        with:
+          name: LlamaLauncher-Setup
+          path: setup
+      - uses: actions/download-artifact@v4
+        with:
+          name: Basalt-test-arguments
+          path: fixtures
+      - name: Install the launcher from this commit
+        run: |
+          $p=Start-Process setup\LlamaLauncher-Setup.exe -ArgumentList '/quiet','/norestart' -Wait -PassThru
+          if($p.ExitCode -notin 0,3010){throw "Setup exited with $($p.ExitCode)"}
+      - name: Install from the kit with downloads blocked
+        run: |
+          $ErrorActionPreference='Stop'
+          $test="$env:RUNNER_TEMP\kit test"; Copy-Item kit $test -Recurse
+          # A wrong-sized model file must be reported.
+          'x' | Set-Content "$test\Qwen4-35B-A3B-NVFP4.basalt"
+          $env:HTTPS_PROXY='http://127.0.0.1:9'; $env:HTTP_PROXY='http://127.0.0.1:9'; $env:KIT_NO_PAUSE='1'
+          New-NetFirewallRule -DisplayName kit-ps -Direction Outbound -Action Block -Program "$env:WINDIR\System32\WindowsPowerShell\v1.0\powershell.exe" | Out-Null
+          $root="$env:LOCALAPPDATA\Basalt\basalt-v0.12.0-windows-x64"
+          foreach($p in "$root\python\python.exe","$root\.venv\Scripts\python.exe"){New-NetFirewallRule -DisplayName kit-py -Direction Outbound -Action Block -Program $p | Out-Null}
+          $out=cmd /c "`"$test\Install-Basalt.cmd`"" 2>&1 | Out-String; $code=$LASTEXITCODE
+          Write-Output $out "exit code $code"
+          if($code -ne 2){throw "Expected doctor's no-GPU result, got $code"}
+          # This machine has no NVIDIA card, so Basalt's own check must be the only thing that complains.
+          foreach($want in 'All files are complete','server CLI loads','incomplete or an older version'){if($out -notmatch $want){throw "Missing in the output: $want"}}
+          if($out -match 'STOPPED'){throw 'The kit stopped'}
+          if($out -match 'Python environment'){throw 'Basalt is not happy with the Python parts'}
+          $fixtures=Resolve-Path fixtures\basalt-args.json
+          Push-Location $root
+          try {
+            & .\.venv\Scripts\python.exe -m serve.server --help | Out-Null
+            if($LASTEXITCODE){throw 'Launcher entry point failed'}
+            @'
+          import json, sys
+          from serve.config import build_parser, parse_settings, engine_flags_of, check_engine_flags, engine_build_of
+          exe = r"bin\basalt.exe"
+          assert engine_build_of(exe)["version"] == "0.12.0"
+          flags = engine_flags_of(exe)
+          assert flags
+          for argv in json.load(open(sys.argv[1], encoding="utf-8-sig")):
+              assert argv[:2] == ["-m", "serve.server"]
+              args, _, _, words = parse_settings(build_parser(), argv[2:])
+              check_engine_flags(words, flags, args.alias)
+              print("Accepted launcher settings for", args.alias)
+          '@ | & .\.venv\Scripts\python.exe - $fixtures
+            if($LASTEXITCODE){throw 'Engine or argument validation failed'}
+          } finally { Pop-Location }
+          Add-Content "$test\requirements.txt" 'damage'
+          $out=cmd /c "`"$test\Install-Basalt.cmd`"" 2>&1 | Out-String
+          if($LASTEXITCODE -ne 1){throw 'Damaged kit was not rejected'}
+          if($out -notmatch 'Damaged: requirements.txt'){throw "Damage was not noticed: $out"}
+          exit 0
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Basalt-Offline-Kit
+          path: kit
+          retention-days: 7
+          if-no-files-found: error

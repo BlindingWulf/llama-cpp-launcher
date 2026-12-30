@@ -46,9 +46,18 @@ PolyStrata's vision encoder keeps the encoded pictures of requests in `strata-vi
 
 Basalt is an additional local engine for NVIDIA Blackwell GPUs (the GeForce RTX 50-series, such as the RTX 5070, 5080 and 5090); it does not run on older GPUs. Install a Windows release from [Basalt](https://github.com/jesdga95/basalt), including its Python environment and CUDA 13 libraries, then choose its folder on the Engines page. Add a `.basalt` pack as a model of its own, or select a GGUF profile, choose Basalt as its engine and pick the pack converted from it.
 
-The launcher reads the supported model families from the installed Basalt, so a family that a later release adds needs no launcher update. Version 2 packs, version 3 packs and packs in parts (`NAME-01.basalt`, `NAME-02.basalt`, …; select part 1) are read; version 3 needs Basalt 0.8 or newer. Image input is turned on when the pack has an image encoder, and speculation when it has a drafter; neither is required.
+The launcher reads the server's model registry. The engine binary must also include that architecture. For example, the standard 0.12.0 release omits Qwen3.6-35B-A3B. Keep your older installation for that model or use a custom build with `-DBASALT_MODELS=qwen35moe`. Version 2 packs, version 3 packs and packs in parts (`NAME-01.basalt`, `NAME-02.basalt`, …; select part 1) are read; version 3 needs Basalt 0.8 or newer. Image input is turned on when the pack has an image encoder, and speculation when it has a drafter; neither is required.
 
 The launcher passes the context, slot count, thinking, reasoning effort and temperature, and the nearest KV cache format the model accepts (4-bit K and V is `nvfp4` since Basalt 0.8, which removed `q4_0`). A Custom memory policy's RAM reserve is passed too. Thinking, effort and temperature are defaults: a request that names its own wins. Basalt manages its own expert placement and memory. It listens on loopback; the launcher's Tailscale forwarding can share that local API.
+
+### Installing or updating Basalt 0.12.0 on Windows x64
+
+1. Stop the running server and close the launcher. Install `LlamaLauncher-Setup.exe`. The launcher and Basalt are separate downloads.
+2. For an online install, follow the [0.12.0 setup guide](https://github.com/jesdga95/basalt/blob/v0.12.0/docs/install.md) in a new folder. For an offline install, download both **LlamaLauncher-Setup** and **Basalt-Offline-Kit** from the same successful **Basalt offline kit** Actions run. Extract both downloads and run the launcher installer before running `Install-Basalt.cmd` from the extracted kit. Keep the inner ZIP files intact. The kit checks the files, installs Python and the pinned wheels, copies the CUDA libraries from the launcher, and runs Basalt's hardware checks. It needs an installed NVIDIA driver. Model packs are separate.
+3. On **Engines**, select the Basalt folder containing `bin`, `serve` and `.venv`. The kit uses `%LOCALAPPDATA%\Basalt\basalt-v0.12.0-windows-x64`. To roll back, stop the server and select the previous folder. Keep custom builds in their own folders because rerunning the kit refreshes this version's files and virtual environment.
+4. Select the existing model pack. Start with one slot, confirm that a short chat completes, then check your usual long context. For a vision pack, try an image. If a client supplies its own reasoning effort or temperature, it overrides the launcher defaults.
+
+On supported Mistral 5 Nano and Muse Glimmer builds, **Use system RAM for Basalt KV cache** sends `--kv-resident host`. It is off by default and independent of llama.cpp's RAM setting. It can free VRAM at the cost of RAM and slower long-context requests. Check the effective cache format in the launcher, save and restart after changing it. Availability depends on the installed Basalt flag table.
 
 ## Engine updates
 

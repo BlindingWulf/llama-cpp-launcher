@@ -32,7 +32,7 @@ On first launch the app asks which engine should run your models and recommends 
 | **llama.cpp · NVIDIA (CUDA)** | NVIDIA GeForce and RTX cards. The fastest choice for NVIDIA. |
 | **llama.cpp · Any graphics card (Vulkan)** | AMD, Intel and NVIDIA cards. |
 | **llama.cpp · Processor only (CPU)** | PCs without a usable graphics card. Slowest, but it works everywhere. |
-| **Basalt** | **NVIDIA RTX 50-series (Blackwell) cards only**, such as the RTX 5070, 5080 and 5090. Runs a model from its `.basalt` pack: Qwen3.8 Flash-Next, Qwen4 and every other model your Basalt release supports. Works with Basalt 0.11, including packs split into parts. [Installed separately](https://github.com/jesdga95/basalt). |
+| **Basalt** | **NVIDIA RTX 50-series (Blackwell) cards only**, such as the RTX 5070, 5080 and 5090. Runs a model from its `.basalt` pack: Qwen3.8 Flash-Next, Qwen4 and every other model your Basalt release supports. Supports [Basalt 0.12.0](https://github.com/jesdga95/basalt/releases/tag/v0.12.0) and multi-part packs. [Install it separately](docs/DETAILS.md#basalt). |
 | **PolyStrata** | Experimental engine for large mixture-of-experts models such as Qwen3.8 Flash-Next. [Installed separately](https://github.com/VecSzn/PolyStrata). |
 | **Custom engine** | Your own llama.cpp build: any folder that contains `llama-server.exe`. |
 
@@ -61,13 +61,15 @@ Open the **Network** page for the addresses and the API key.
 
 Click **Check for updates** in the header. The launcher checks the official llama.cpp Windows builds on GitHub and only downloads when you click **Download and install update…**. Downloads are SHA-256 checked and tested before they become active, and **Roll back engine** restores the previous build. Your models and settings are never changed by an engine update.
 
+For **Basalt**, stop the server and use **Engines → Basalt → Check for update**. Install the new engine in its own folder, then select it under **Basalt folder**. The launcher leaves existing Basalt installations alone. See [offline setup and rollback](docs/DETAILS.md#basalt).
+
 ## Privacy
 
 Settings are stored in `%LOCALAPPDATA%\LlamaLauncher`. API keys stay on your PC, and diagnostic reports leave out keys, paths, model names and conversations. Engine update checks only contact GitHub when you ask, unless you turn on automatic checks. See [technical details](docs/DETAILS.md) for how memory checks, process ownership and the engines work.
 
 ## Build from source
 
-You need Windows x64, PowerShell 7, an internet connection and about 5 GB of free space.
+You need Windows x64, PowerShell 7, an internet connection, free space for the build tools and installer, and the verified TurboQuant runtime in `runtime\experimental\turboquant-cuda-b10726`. The **Build installer** workflow retrieves that runtime from the pinned 1.3.9 installer. The **Basalt offline kit** workflow builds both downloads and checks them together on Windows.
 
 ```powershell
 pwsh -File build.ps1
